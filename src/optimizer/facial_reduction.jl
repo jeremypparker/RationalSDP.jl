@@ -355,20 +355,33 @@ end
 function _affine_form_violation(
     problem::ProblemData,
     indices::Vector{Int},
-    values::Vector{ExactRational},
+    values::Vector{ExactRational}; threaded::Bool = false,
 )
     problem.affine === nothing && return "no exact affine parametrization is available"
     particular, nullspace = problem.affine
     value = sum((particular[index] * coefficient for (index, coefficient) in zip(indices, values)); init = zero(ExactRational))
     iszero(value) || return "particular value=$(_format_exact_rational_compact(value))"
-    for column in axes(nullspace, 2)
-        value = sum(
-            (nullspace[index, column] * coefficient for (index, coefficient) in zip(indices, values));
-            init = zero(ExactRational),
-        )
-        iszero(value) || return "affine_basis=$(column), value=$(_format_exact_rational_compact(value))"
+    function first_violation(columns)
+        for column in columns
+            residual = sum(
+                (nullspace[i, column] * c for (i, c) in zip(indices, values));
+                init = zero(ExactRational),
+            )
+            iszero(residual) || return "affine_basis=$(column), value=$(_format_exact_rational_compact(residual))"
+        end
+        return nothing
     end
-    return nothing
+    columns = axes(nullspace, 2)
+    if !threaded || nthreads() == 1 || isempty(columns) || length(indices) * length(columns) < 16_384
+        return first_violation(columns)
+    end
+    chunks = collect(Iterators.partition(columns, cld(length(columns), nthreads())))
+    failures = Vector{Union{Nothing,String}}(nothing, length(chunks))
+    _foreach_face_index(eachindex(chunks), true) do i
+        failures[i] = first_violation(chunks[i])
+    end
+    first_failure = findfirst(!isnothing, failures)
+    return first_failure === nothing ? nothing : failures[first_failure]
 end
 
 function _block_annihilation_violation(
@@ -3723,7 +3736,7 @@ end
 
 function _exact_exposing_slack_violation(
     problem::ProblemData,
-    reduction::_CertifiedFacialReduction,
+    reduction::_CertifiedFacialReduction; threaded::Bool = false,
 )
     slack = reduction.exposing_slack
     slack === nothing && return "no exact exposing slack is attached"
@@ -3763,7 +3776,7 @@ function _exact_exposing_slack_violation(
 
     any(!iszero, slack) || return "exact exposing slack is zero"
     indices = findall(!iszero, slack)
-    affine_violation = _affine_form_violation(problem, indices, slack[indices])
+    affine_violation = _affine_form_violation(problem, indices, slack[indices]; threaded)
     affine_violation === nothing ||
         return "exact exposing slack does not vanish on the affine slice ($(affine_violation))"
     return nothing
@@ -3852,7 +3865,7 @@ function _reconstruct_exact_exposing_slack(
         copy(reduction.keep_bases),
         slack,
     )
-    _exact_exposing_slack_violation(problem, candidate) === nothing || return nothing
+    _exact_exposing_slack_violation(problem, candidate; threaded = settings.threaded) === nothing || return nothing
     return slack
 end
 
@@ -3862,7 +3875,7 @@ function _with_exact_exposing_slack(
     settings::Settings,
 )
     if reduction.exposing_slack !== nothing
-        return _exact_exposing_slack_violation(problem, reduction) === nothing ? reduction :
+        return _exact_exposing_slack_violation(problem, reduction; threaded = settings.threaded) === nothing ? reduction :
                nothing
     end
     slack = _reconstruct_exact_exposing_slack(problem, reduction, settings)
@@ -3971,7 +3984,7 @@ function _cached_facial_reduction_violation(
         return "cached reduction has no exposed scalar or PSD face"
     end
     if reduction.exposing_slack !== nothing
-        return _exact_exposing_slack_violation(problem, reduction)
+        return _exact_exposing_slack_violation(problem, reduction; threaded = settings.threaded)
     end
     for position in reduction.exposed_scalars
         violation = _cached_scalar_face_violation(problem, position)
@@ -4200,7 +4213,6 @@ function _sieve_row_reduction(
     multiplier::Vector{ExactRational},
     source::AbstractString,
     ;
-    cache::_FacialReductionExactCache = _FacialReductionExactCache(problem),
     row_override::Union{Nothing,Vector{ExactRational}} = nothing,
     rhs_override::Union{Nothing,ExactRational} = nothing,
 )
@@ -4209,11 +4221,36 @@ function _sieve_row_reduction(
 
     row = row_override === nothing ? vec(transpose(multiplier) * problem.A) : row_override
     rhs = rhs_override === nothing ? dot(multiplier, problem.b) : rhs_override
+    checked = _check_sieve_row(opt.settings, problem, multiplier, source, row, rhs,
+                               _facial_reduction_free_positions(problem))
+    return checked === nothing ? nothing : _finish_sieve_row(opt, problem, checked)
+end
+
+struct _CheckedSieveRow
+    source::String
+    multiplier::Vector{ExactRational}
+    row::Vector{ExactRational}
+    scalars::Dict{Int,ExactRational}
+    blocks::Dict{Int,Matrix{ExactRational}}
+end
+
+# Workers use only immutable problem inputs and their own rational matrices.
+# Exact kernel construction, logging, and publication happen on the caller.
+function _check_sieve_row(settings, problem, multiplier, source, row, rhs, free_positions)
     iszero(rhs) || return nothing
 
-    free_positions = _facial_reduction_free_positions(problem)
-    all(iszero, row[free_positions]) || return nothing
+    any(!iszero, row) || return nothing
+    all(j -> iszero(row[j]), free_positions) || return nothing
 
+    for block in problem.blocks
+        any(p -> row[p] < 0, block.diagonal_positions) && return nothing
+        for (k, (i, j)) in enumerate(block.local_positions)
+            if i != j && !iszero(row[block.global_positions[k]]) &&
+               (iszero(row[block.diagonal_positions[i]]) || iszero(row[block.diagonal_positions[j]]))
+                return nothing
+            end
+        end
+    end
     scalar_slack = Dict{Int,ExactRational}(
         index => row[index] for index in problem.positive_scalars
     )
@@ -4229,7 +4266,8 @@ function _sieve_row_reduction(
     # eigensolver failure keeps the exact path.
     for block_index in keys(block_slack)
         matrix = block_slack[block_index]
-        F = _facial_reduction_float_type(opt.settings)
+        any(!iszero, matrix) || continue
+        F = _facial_reduction_float_type(settings)
         numeric_matrix = try
             F.(matrix)
         catch
@@ -4250,20 +4288,23 @@ function _sieve_row_reduction(
 
     all(_positive_semidefinite_exact(block_slack[index]) for index in keys(block_slack)) ||
         return nothing
-    any(!iszero, row) || return nothing
 
+    return _CheckedSieveRow(source, Vector(multiplier), row, scalar_slack, block_slack)
+end
+
+function _finish_sieve_row(opt, problem, checked)
     reduction = _certified_reduction_from_exact_slack(
         opt,
         problem,
-        scalar_slack,
-        block_slack,
-        source,
+        checked.scalars,
+        checked.blocks,
+        checked.source,
     )
     reduction === nothing && return nothing
     return _SieveRowCertificate(
-        String(source),
-        copy(multiplier),
-        vcat(row, rhs),
+        checked.source,
+        checked.multiplier,
+        vcat(checked.row, zero(ExactRational)),
         reduction,
     )
 end
@@ -4280,7 +4321,7 @@ end
 
 function _exact_row_reduction_with_multipliers(
     A::Matrix{ExactRational},
-    b::Vector{ExactRational},
+    b::Vector{ExactRational}; threaded::Bool = false,
 )
     size(A, 1) == length(b) || error("Affine equality matrix and rhs dimensions must match.")
     row_count = size(A, 1)
@@ -4306,45 +4347,119 @@ function _exact_row_reduction_with_multipliers(
         _exact_rref(hcat(transpose(square), Matrix{ExactRational}(I, rank, rank)))[:, rank + 1:(2 * rank)],
     )
 
-    multipliers = Vector{Vector{ExactRational}}()
-    for row_index in nonzero_rows
+    multipliers = Vector{Vector{ExactRational}}(undef, length(nonzero_rows))
+    valid = fill(false, length(nonzero_rows)) # byte array: disjoint writes per row
+    _foreach_face_index(eachindex(nonzero_rows), threaded) do i
+        row_index = nonzero_rows[i]
         coefficients = inverse * vec(reduced[row_index, pivot_columns])
         multiplier = zeros(ExactRational, row_count)
         multiplier[independent_rows] = coefficients
-        vec(transpose(multiplier) * augmented) == vec(reduced[row_index, :]) ||
-            return reduced, Vector{Vector{ExactRational}}()
-        push!(multipliers, multiplier)
+        valid[i] = vec(transpose(multiplier) * augmented) == vec(reduced[row_index, :])
+        multipliers[i] = multiplier
     end
+    all(valid) || return reduced, Vector{Vector{ExactRational}}()
     return reduced, multipliers
+end
+
+function _foreach_face_index(f, indices, threaded)
+    if threaded && nthreads() > 1 && length(indices) > 1
+        @threads :dynamic for i in indices
+            f(i)
+        end
+    else
+        foreach(f, indices)
+    end
+    return
+end
+
+function _append_sieve_rows!(prepare, certificates, opt, problem, count)
+    free_positions = _facial_reduction_free_positions(problem)
+    workers = opt.settings.threaded ? nthreads() : 1
+    # Keep at most a small batch of successful rows with their full PSD blocks.
+    for batch in Iterators.partition(1:count, 4 * workers)
+        results = Vector{Union{Nothing,_CheckedSieveRow}}(nothing, length(batch))
+        _foreach_face_index(eachindex(results), opt.settings.threaded) do slot
+            weights, row, rhs, source = prepare(batch[slot])
+            iszero(rhs) || return
+            for sign in (1, -1)
+                checked = _check_sieve_row(
+                    opt.settings, problem, sign * weights, source(sign),
+                    sign * row, rhs, free_positions,
+                )
+                if checked !== nothing
+                    results[slot] = checked
+                    break # a nonzero PSD slack has only one admissible sign
+                end
+            end
+        end
+        for checked in results
+            checked === nothing && continue
+            certificate = _finish_sieve_row(opt, problem, checked)
+            certificate === nothing || push!(certificates, certificate)
+        end
+    end
+    return
+end
+
+# Bounded sparse elimination for systems too large to build dense RREF
+# provenance. Carry the same exact row operations on the multipliers.
+function _sparse_sieve_certificates!(certificates, opt, problem, budget)
+    budget <= 0 && return
+    rows = sparse(transpose(hcat(sparse(problem.A), sparse(problem.b))))
+    m = size(rows, 2)
+    priority = falses(size(rows, 1))
+    priority[_facial_reduction_free_positions(problem)] .= true
+    priority[end] = true # a nonzero RHS cannot expose a face
+    pivots = Dict{Int,Tuple{SparseVector{ExactRational,Int},SparseVector{ExactRational,Int}}}()
+    candidates = Tuple{Int,SparseVector{ExactRational,Int},SparseVector{ExactRational,Int}}[]
+    for i in sortperm(1:m; by = j -> length(nzrange(rows, j)))
+        budget -= length(nzrange(rows, i)) + 1
+        budget < 0 && break
+        row = rows[:, i]
+        weights = sparsevec([i], ExactRational[1], m)
+        combined = false
+        while nnz(row) > 0
+            indices = row.nzind
+            first_free = findfirst(j -> priority[j], indices)
+            pivot = first_free === nothing ? first(indices) : indices[first_free]
+            if !haskey(pivots, pivot)
+                # Rows can be useful pivots even when the row itself is indefinite.
+                pivots[pivot] = (row, weights)
+                break
+            end
+            other, provenance = pivots[pivot]
+            budget -= nnz(row) + nnz(other) + nnz(weights) + nnz(provenance)
+            budget < 0 && break
+            scale = row[pivot] / other[pivot]
+            row = dropzeros!(row - scale * other)
+            weights = dropzeros!(weights - scale * provenance)
+            combined = true
+        end
+        budget < 0 && break
+        if combined && nnz(row) > 0 && !any(j -> priority[j], row.nzind)
+            push!(candidates, (i, row, weights))
+        end
+    end
+    _append_sieve_rows!(certificates, opt, problem, length(candidates)) do j
+        i, row, weights = candidates[j]
+        return weights, Vector(row[1:end-1]), zero(ExactRational),
+               sign -> "Sieve sparse transformed row $(i)"
+    end
+    return
 end
 
 function _sieve_facial_reduction_certificates(
     opt::Optimizer,
     problem::ProblemData,
-    ;
-    cache::_FacialReductionExactCache = _FacialReductionExactCache(problem),
 )
     problem.affine === nothing && return _SieveRowCertificate[]
     row_count = size(problem.A, 1)
     certificates = _SieveRowCertificate[]
 
-    for row_index in 1:row_count
-        unit = zeros(ExactRational, row_count)
-        unit[row_index] = 1 // 1
-        for sign in (1 // 1, -1 // 1)
-            multiplier = sign .* unit
-            source = "Sieve affine row $(row_index) ($(sign > 0 ? "+" : "-"))"
-            certificate = _sieve_row_reduction(
-                opt,
-                problem,
-                multiplier,
-                source;
-                cache,
-                row_override = sign .* vec(problem.A[row_index, :]),
-                rhs_override = sign * problem.b[row_index],
-            )
-            certificate === nothing || push!(certificates, certificate)
-        end
+    _append_sieve_rows!(certificates, opt, problem, row_count) do i
+        weights = sparsevec([i], ExactRational[1], row_count)
+        return weights, problem.A[i, :], problem.b[i],
+               sign -> "Sieve affine row $(i) ($(sign > 0 ? "+" : "-"))"
     end
 
     if BigInt(row_count) * (size(problem.A, 2) + 1) >
@@ -4353,25 +4468,18 @@ function _sieve_facial_reduction_certificates(
             opt,
             "Facial reduction Sieve: skipping transformed-row provenance for " *
             "a large affine system ($(row_count)×$(size(problem.A, 2))); " *
-            "individual exact rows were still inspected",
+            "individual exact rows inspected; using budgeted sparse combinations",
         )
+        _sparse_sieve_certificates!(certificates, opt, problem,
+                                    opt.settings.facial_reduction_sieve_transform_max_entries)
         return certificates
     end
 
-    _, multipliers = _exact_row_reduction_with_multipliers(problem.A, problem.b)
-    for (row_index, multiplier) in enumerate(multipliers)
-        for sign in (1 // 1, -1 // 1)
-            signed_multiplier = sign .* multiplier
-            source = "Sieve transformed row $(row_index) ($(sign > 0 ? "+" : "-"))"
-            certificate = _sieve_row_reduction(
-                opt,
-                problem,
-                signed_multiplier,
-                source;
-                cache,
-            )
-            certificate === nothing || push!(certificates, certificate)
-        end
+    reduced, multipliers = _exact_row_reduction_with_multipliers(problem.A, problem.b; threaded = opt.settings.threaded)
+    _append_sieve_rows!(certificates, opt, problem, length(multipliers)) do i
+        weights = multipliers[i]
+        return weights, reduced[i, 1:end-1], reduced[i, end],
+               sign -> "Sieve transformed row $(i) ($(sign > 0 ? "+" : "-"))"
     end
     return certificates
 end
@@ -5035,7 +5143,7 @@ function _merge_certified_facial_reductions(
             keep_bases,
             exposing_slack,
         )
-        violation = _exact_exposing_slack_violation(problem, merged)
+        violation = _exact_exposing_slack_violation(problem, merged; threaded = opt.settings.threaded)
         if violation !== nothing
             _log(
                 opt,
@@ -5066,10 +5174,8 @@ end
 function _sieve_facial_reduction_pass(
     opt::Optimizer,
     problem::ProblemData,
-    ;
-    cache::_FacialReductionExactCache = _FacialReductionExactCache(problem),
 )
-    certificates = _sieve_facial_reduction_certificates(opt, problem; cache)
+    certificates = _sieve_facial_reduction_certificates(opt, problem)
     isempty(certificates) && return nothing
     reductions = [certificate.reduction for certificate in certificates]
     merged = _merge_certified_facial_reductions(opt, problem, reductions)
@@ -5086,8 +5192,7 @@ function _sieve_facial_reduction_problem(
     pass_limit = max(1, _barrier_dimension(problem) + 1)
     for pass_index in 1:pass_limit
         _record_facial_reduction_path!(:sieve)
-        cache = _FacialReductionExactCache(current)
-        result = _sieve_facial_reduction_pass(opt, current; cache)
+        result = _sieve_facial_reduction_pass(opt, current)
         result === nothing && break
         reduction = result.reduction
         reduced = _apply_facial_reduction(
@@ -5561,21 +5666,6 @@ function _remap_block_structure(
     )
 end
 
-function _face_basis_coefficient(
-    keep_basis::Matrix{ExactRational},
-    i::Int,
-    j::Int,
-    a::Int,
-    b::Int,
-)
-    return if a == b
-        keep_basis[i, a] * keep_basis[j, a]
-    else
-        keep_basis[i, a] * keep_basis[j, b] +
-        keep_basis[i, b] * keep_basis[j, a]
-    end
-end
-
 function _compact_face_coordinate_data(
     problem::ProblemData,
     exposed_scalars::Vector{Int},
@@ -5616,15 +5706,14 @@ function _compact_face_coordinate_data(
         replacement === nothing && continue
         compact_replacement = _remap_block_structure(replacement, extended_to_compact)
         push!(compact_blocks, compact_replacement)
+        support = [findall(!iszero, row) for row in eachrow(keep_basis)]
         for (old_local_index, (i, j)) in enumerate(block.local_positions)
             old_position = block.global_positions[old_local_index]
-            for (new_local_index, (a, b)) in enumerate(replacement.local_positions)
-                coefficient = _face_basis_coefficient(keep_basis, i, j, a, b)
-                iszero(coefficient) && continue
-                old_from_compact[
-                    old_position,
-                    compact_replacement.global_positions[new_local_index],
-                ] += coefficient
+            for a in support[i], b in support[j]
+                hi, lo = max(a, b), min(a, b)
+                index = div(hi * (hi - 1), 2) + lo
+                old_from_compact[old_position, compact_replacement.global_positions[index]] +=
+                    keep_basis[i, a] * keep_basis[j, b]
             end
         end
     end
@@ -5639,7 +5728,7 @@ function _compact_face_coordinate_data(
     end
     return (
         source_positions = source_positions,
-        old_from_compact = old_from_compact,
+        old_from_compact = dropzeros!(old_from_compact),
         blocks = compact_blocks,
         positive_scalars = compact_positive_scalars,
     )
@@ -5693,6 +5782,98 @@ function _orthogonal_face_keep_basis(U::Matrix{ExactRational})
     # Each step is an invertible rational column operation, so range(V) =
     # range(U). No proposed kernel direction is certified by conditioning.
     return V
+end
+
+# A coordinate chart for the congruence x = T*y. If T contains a permuted
+# identity, y is a subvector of x. Only the remaining rows impose equations.
+function _face_chart_rows(T)
+    rows = zeros(Int, size(T, 2))
+    counts = zeros(Int, size(T, 1))
+    for row in rowvals(T)
+        counts[row] += 1
+    end
+    for col in axes(T, 2)
+        for p in nzrange(T, col)
+            row = rowvals(T)[p]
+            if counts[row] == 1 && isone(nonzeros(T)[p])
+                rows[col] = row
+                break
+            end
+        end
+        iszero(rows[col]) && return nothing
+    end
+    return rows
+end
+
+function _restrict_face_chart(affine, T, chart, settings, checkpoint)
+    affine === nothing && return nothing
+    p, basis = affine
+    remaining = setdiff(axes(T, 1), chart)
+    # Enforce x[remaining] = T[remaining,:]*x[chart] in old free coordinates.
+    # This is the packed symmetric form of X*U = 0 for a kernel basis U.
+    N = sparse(basis)
+    retained = N[chart, :]
+    transform = T[remaining, :]
+    equations = dropzeros!(N[remaining, :] - transform * retained)
+    rhs = transform * p[chart] - p[remaining]
+    active = [j for j in axes(equations, 2) if !isempty(nzrange(equations, j))]
+    checkpoint !== nothing && checkpoint(
+        "face chart: solving $(length(rhs)) equations in $(length(active)) active free coordinates",
+    )
+    local_affine = _solve_affine_system(Matrix(equations[:, active]), rhs)
+    local_affine === nothing && return nothing
+    offset, directions = local_affine
+    inactive = setdiff(axes(equations, 2), active)
+    columns = length(inactive) + size(directions, 2)
+    entries = big(length(chart)) * (1 + columns)
+    bytes_per_entry = max(32, cld(Base.summarysize(nonzeros(N)), max(1, nnz(N))))
+    _check_affine_lift_budget(entries, entries * bytes_per_entry, settings)
+    active_basis = retained[:, active]
+    particular = p[chart] + active_basis * offset
+    nullspace = Matrix(hcat(retained[:, inactive], active_basis * sparse(directions)))
+    return particular, nullspace
+end
+
+function _extended_face_affine(problem, exposed_scalars, keep_bases, block_replacements,
+                               total_dimension, source_positions, settings, checkpoint)
+    old_dimension = length(problem.objective_vector_raw)
+    extra_row_indices = Vector{Vector{Int}}()
+    extra_row_values = Vector{Vector{ExactRational}}()
+    extra_rhs = ExactRational[]
+
+    for position in unique(sort(exposed_scalars))
+        push!(extra_row_indices, [position])
+        push!(extra_row_values, ExactRational[1 // 1])
+        push!(extra_rhs, 0 // 1)
+    end
+
+    for (block_index, block) in enumerate(problem.blocks)
+        keep_basis = get(keep_bases, block_index, nothing)
+        keep_basis === nothing && continue
+        restrictions, rhs = _face_reduction_rows(
+            block,
+            keep_basis,
+            get(block_replacements, block_index, nothing),
+        )
+        append!(extra_row_indices, restrictions.indices)
+        append!(extra_row_values, restrictions.values)
+        append!(extra_rhs, rhs)
+    end
+    extra_restrictions = _SparseAffineRestrictions(extra_row_indices, extra_row_values)
+
+    checkpoint !== nothing && checkpoint(
+        "face application: restricting affine parametrization with $(length(extra_rhs)) exact face equation(s)",
+    )
+    extended = _extend_and_restrict_affine_system(
+        problem.affine,
+        total_dimension - old_dimension,
+        extra_restrictions,
+        extra_rhs,
+        checkpoint = checkpoint,
+        settings = settings,
+    )
+    extended === nothing && return nothing
+    return extended[1][source_positions], extended[2][source_positions, :]
 end
 
 function _apply_facial_reduction(
@@ -5757,67 +5938,27 @@ function _apply_facial_reduction(
     checkpoint !== nothing && checkpoint(
         "face application: rebuilding $(length(problem.blocks)) PSD block(s) in $(total_dimension) variables",
     )
-    extra_row_indices = Vector{Vector{Int}}()
-    extra_row_values = Vector{Vector{ExactRational}}()
-    extra_rhs = ExactRational[]
-
-    for position in unique(sort(exposed_scalars))
-        push!(extra_row_indices, [position])
-        push!(extra_row_values, ExactRational[1 // 1])
-        push!(extra_rhs, 0 // 1)
-    end
-
-    for (block_index, block) in enumerate(problem.blocks)
-        keep_basis = get(keep_bases, block_index, nothing)
-        keep_basis === nothing && continue
-        restrictions, rhs = _face_reduction_rows(
-            block,
-            keep_basis,
-            get(block_replacements, block_index, nothing),
-        )
-        append!(extra_row_indices, restrictions.indices)
-        append!(extra_row_values, restrictions.values)
-        append!(extra_rhs, rhs)
-    end
-    extra_restrictions = _SparseAffineRestrictions(extra_row_indices, extra_row_values)
-
-    checkpoint !== nothing && checkpoint(
-        "face application: restricting affine parametrization with $(length(extra_rhs)) exact face equation(s)",
-    )
-    extended_affine = _extend_and_restrict_affine_system(
-        problem.affine,
-        total_dimension - old_dimension,
-        extra_restrictions,
-        extra_rhs,
-        checkpoint = checkpoint,
-        settings = settings,
-    )
-    checkpoint !== nothing && checkpoint(
-        "face application: eliminating superseded PSD coordinates",
-    )
+    checkpoint !== nothing && checkpoint("face application: eliminating superseded PSD coordinates")
     compact_data = _compact_face_coordinate_data(
-        problem,
-        exposed_scalars,
-        keep_bases,
-        block_replacements,
-        total_dimension,
+        problem, exposed_scalars, keep_bases, block_replacements, total_dimension,
     )
     old_from_compact = compact_data.old_from_compact
-    A = Matrix{ExactRational}(problem.A * old_from_compact)
+    # Prefer the chart when it removes fewer coordinates than the extended
+    # method introduces. Arbitrary keep bases still use the general lift.
+    removed = old_dimension - size(old_from_compact, 2)
+    chart = removed < total_dimension - old_dimension ? _face_chart_rows(old_from_compact) : nothing
+    affine = if chart === nothing
+        _extended_face_affine(problem, exposed_scalars, keep_bases, block_replacements,
+                              total_dimension, compact_data.source_positions, settings, checkpoint)
+    else
+        _restrict_face_chart(problem.affine, old_from_compact, chart, settings, checkpoint)
+    end
+    A = Matrix{ExactRational}(sparse(problem.A) * old_from_compact)
     b = copy(problem.b)
     objective_vector_raw =
         Vector{ExactRational}(transpose(old_from_compact) * problem.objective_vector_raw)
     objective_vector_min =
         Vector{ExactRational}(transpose(old_from_compact) * problem.objective_vector_min)
-    affine = if extended_affine === nothing
-        nothing
-    else
-        extended_particular, extended_nullspace = extended_affine
-        (
-            extended_particular[compact_data.source_positions],
-            extended_nullspace[compact_data.source_positions, :],
-        )
-    end
     old_particular, old_nullspace = problem.affine === nothing ?
         (ExactRational[], zeros(ExactRational, 0, 0)) : problem.affine
     affine_representation_complete = size(problem.A, 1) > 0 ||

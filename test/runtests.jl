@@ -3107,6 +3107,58 @@ include("solver_recovery_regressions.jl")
         end
     end
 
+    @testset "Disjoint parallel barrier blocks" begin
+        R = RationalSDP
+        blocks = R.NumericBlock[]
+        x = Float64[]
+        for i in 1:16
+            offset = length(x)
+            append!(x, [1.0 + i, 0.25, 2.0 + i])
+            block = R.BlockStructure(2, fill(nothing, 3), offset .+ [1, 2, 3],
+                                     [(1, 1), (2, 1), (2, 2)], offset .+ [1, 3])
+            push!(blocks, R.NumericBlock(block))
+        end
+        reference = R._barrier_value_grad_hess(x, blocks, Int[], R.Settings(threaded=false))
+        for _ in 1:8
+            value, grad, hess = R._barrier_value_grad_hess(x, blocks, Int[], R.Settings(threaded=true))
+            @test value ≈ reference[1]
+            @test grad == reference[2]
+            @test hess == reference[3]
+        end
+    end
+
+    @testset "Low-codimension face reconstructed in original coordinates" begin
+        R = RationalSDP
+        T = Rational{BigInt}
+        model = rational_model(T)
+        @variable(model, X[1:4, 1:4], PSD)
+        @constraint(model, X[1, 1] == 2)
+        @constraint(model, X[3, 3] == 3)
+        MOI.Utilities.attach_optimizer(backend(model))
+        problem = R._extract_problem(unsafe_backend(model))
+        B = T[1 0 0; 0 1 0; 0 0 1; 1//2 -1 2]
+        messages = String[]
+        reduced = R._apply_facial_reduction(problem, Int[], Dict(1 => B);
+            checkpoint = msg -> push!(messages, msg))
+        @test any(startswith("face chart: solving 4 equations"), messages)
+        p, N = reduced.affine
+        @test size(N, 2) == 4 # six independent entries of Y minus two equalities
+        @test R.Nemo.rank(R._to_nemo_matrix(N)) == 4
+        lift = reduced.solution_lift
+        @test problem.A * (lift * p) == problem.b
+        @test iszero(problem.A * (lift * N))
+        for point in (p, (p + N[:, j] for j in axes(N, 2))...)
+            Y = R._vector_to_matrix(point, only(reduced.blocks))
+            @test R._vector_to_matrix(lift * point, only(problem.blocks)) == B * Y * B'
+        end
+        map = R.sparse(T[1 0; 0 1; 1 1])
+        chart = R._face_chart_rows(map)
+        @test chart == [1, 2]
+        @test R._restrict_face_chart((T[0, 0, 1], zeros(T, 3, 0)), map, chart,
+                                     R.Settings(), nothing) === nothing
+        @test R._face_chart_rows(R.sparse(T[1 1; 1 -1])) === nothing
+    end
+
     @testset "Sieve exact affine-row certificates" begin
         block = RationalSDP.BlockStructure(
             2,
@@ -3205,6 +3257,54 @@ include("solver_recovery_regressions.jl")
             certificate -> !occursin("transformed", certificate.source),
             limited_certificates,
         )
+
+        sparse_certificates = eltype(certificates)[]
+        RationalSDP._sparse_sieve_certificates!(sparse_certificates, opt, transformed_problem, 100)
+        @test any(c -> c.row[1:3] == Rational{BigInt}[0, 0, 1], sparse_certificates)
+        for c in sparse_certificates
+            @test c.row == vcat(transformed_problem.A' * c.multiplier,
+                                dot(transformed_problem.b, c.multiplier))
+        end
+
+        @testset "Threaded sieve returns identical ordered certificates" begin
+            # Repetition spans worker batches. Include both signs, a non-PSD
+            # row, and a combination that only exposes a face after elimination.
+            pattern = Rational{BigInt}[1 2 1; -1 0 0; 1 1 1; 1 1 0; 0 0 0]
+            A = repeat(pattern, 6, 1)
+            instance = make_problem(A, zeros(Rational{BigInt}, size(A, 1)))
+            signature(c) = (c.source, c.multiplier, c.row, c.reduction.exposing_slack,
+                            c.reduction.exposed_scalars, c.reduction.keep_bases)
+            for budget in (1000, 100) # dense provenance and bounded sparse elimination
+                serial = RationalSDP.Optimizer{Rational{BigInt}}(
+                    threaded = false, verbose = false,
+                    facial_reduction_sieve_transform_max_entries = budget,
+                )
+                parallel = RationalSDP.Optimizer{Rational{BigInt}}(
+                    threaded = true, verbose = false,
+                    facial_reduction_sieve_transform_max_entries = budget,
+                )
+                expected = signature.(RationalSDP._sieve_facial_reduction_certificates(serial, instance))
+                @test length(expected) >= 12
+                for _ in 1:8
+                    actual = RationalSDP._sieve_facial_reduction_certificates(parallel, instance)
+                    @test signature.(actual) == expected
+                    @test all(c -> c.row == vcat(A' * c.multiplier, 0), actual)
+                end
+            end
+        end
+
+        @testset "Parallel affine validation reports the first violating column" begin
+            dimension = 160
+            instance = make_problem(zeros(Rational{BigInt}, 0, dimension), Rational{BigInt}[])
+            # Choose a form with both vanishing and nonvanishing directions
+            # in each chunk, then an identically vanishing form.
+            indices = collect(1:dimension)
+            weights = Rational{BigInt}.(isodd.(indices))
+            for values in (weights, zero(weights))
+                reference = RationalSDP._affine_form_violation(instance, indices, values)
+                @test RationalSDP._affine_form_violation(instance, indices, values; threaded=true) == reference
+            end
+        end
 
         mixed_block = RationalSDP.BlockStructure(
             2,

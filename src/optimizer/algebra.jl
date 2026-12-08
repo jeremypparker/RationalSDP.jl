@@ -544,6 +544,23 @@ function _sparse_coordinate_restriction_system(
     return coordinate_rows, coordinate_rhs
 end
 
+function _check_affine_lift_budget(output_entries, estimated_bytes, settings)
+    output_limit = settings.facial_reduction_affine_lift_max_output_entries
+    byte_limit = settings.facial_reduction_affine_lift_max_estimated_bytes
+    if output_limit == 0 || output_entries > output_limit ||
+       byte_limit == 0 || estimated_bytes > byte_limit
+        _record_facial_reduction_event!(:affine_lifts_skipped_by_budget)
+        throw(
+            ExactLinearAlgebraError(
+                "bounded affine basis lift",
+                "RationalSDP work limit",
+                "output entries $(output_entries)/$(output_limit), estimated bytes $(estimated_bytes)/$(byte_limit)",
+            ),
+        )
+    end
+    return
+end
+
 function _lift_affine_basis_with_nemo(
     particular::Vector{ExactRational},
     nullspace::Matrix{ExactRational},
@@ -564,7 +581,6 @@ function _lift_affine_basis_with_nemo(
         coordinate_nullspace,
     )
     output_entries = BigInt(old_dimension + added_dimension) * size(coordinate_basis, 2)
-    output_limit = settings.facial_reduction_affine_lift_max_output_entries
     input_entry_count = length(particular) + length(nullspace) + length(coordinate_basis)
     average_entry_bytes = input_entry_count == 0 ? 32 : max(
         32,
@@ -575,18 +591,7 @@ function _lift_affine_basis_with_nemo(
         ),
     )
     estimated_bytes = output_entries * average_entry_bytes
-    byte_limit = settings.facial_reduction_affine_lift_max_estimated_bytes
-    if output_limit == 0 || output_entries > output_limit ||
-       byte_limit == 0 || estimated_bytes > byte_limit
-        _record_facial_reduction_event!(:affine_lifts_skipped_by_budget)
-        throw(
-            ExactLinearAlgebraError(
-                "bounded affine basis lift",
-                "RationalSDP work limit",
-                "output entries $(output_entries)/$(output_limit), estimated bytes $(estimated_bytes)/$(byte_limit)",
-            ),
-        )
-    end
+    _check_affine_lift_budget(output_entries, estimated_bytes, settings)
 
     old_coordinate_dimension = size(nullspace, 2)
     old_coordinate_basis = view(coordinate_basis, 1:old_coordinate_dimension, :)

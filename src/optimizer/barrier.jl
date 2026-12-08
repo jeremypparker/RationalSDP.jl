@@ -276,10 +276,9 @@ function _barrier_value_grad_hess(
     hess = zeros(F, p, p)
 
     if settings.threaded && nthreads() > 1 && length(numeric_blocks) > 1
-        values = zeros(F, Base.Threads.maxthreadid())
+        values = zeros(F, length(numeric_blocks))
         @threads for block_index in eachindex(numeric_blocks)
-            tid = threadid()
-            values[tid] += _block_barrier_value_grad_hess!(
+            values[block_index] = _block_barrier_value_grad_hess!(
                 grad,
                 hess,
                 x,
