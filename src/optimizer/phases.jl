@@ -1450,11 +1450,8 @@ function _newton_phase2!(
     best_objective = dot(c_big, x0 + N_big * z)
     for iteration in 1:settings.max_iterations
         x = x0 + N_big * z
-        barrier_value, barrier_grad_x, barrier_hess_x = _barrier_value_grad_hess(
-            x,
-            numeric_blocks,
-            positive_scalars,
-            settings,
+        barrier_value, barrier_grad_x, hess_z = _phase2_barrier_derivatives(
+            x, N_big, numeric_blocks, positive_scalars,
         )
         value = barrier_parameter * dot(c_big, x) + barrier_value
         objective_grad_z = Nt_big * (barrier_parameter * c_big)
@@ -1478,7 +1475,6 @@ function _newton_phase2!(
                 gradient_norm = relative_grad_norm,
             )
         end
-        hess_z = Nt_big * barrier_hess_x * N_big
         direction = -_solve_spd_system(hess_z, grad_z)
         direction_x = N_big * direction
         directional_derivative = dot(grad_z, direction)
@@ -1523,11 +1519,8 @@ function _newton_phase2!(
         end
     end
     x = x0 + N_big * z
-    _, barrier_grad_x, _ = _barrier_value_grad_hess(
-        x,
-        numeric_blocks,
-        positive_scalars,
-        settings,
+    _, barrier_grad_x, _ = _phase2_barrier_derivatives(
+        x, N_big, numeric_blocks, positive_scalars; compute_hessian = false,
     )
     final_objective_grad = transpose(N_big) * (barrier_parameter * c_big)
     final_barrier_grad = transpose(N_big) * barrier_grad_x
@@ -1707,6 +1700,7 @@ function _phase2_exact_solution(
             gap_bound = zero(F),
         )
     particular, nullspace = problem.affine
+    _log(opt, "Phase II: selecting visible affine directions ($(F))")
     phase2_nullspace = _phase2_nullspace(problem, F)
     reduced_affine_directions = size(phase2_nullspace, 2) < size(nullspace, 2)
     if size(phase2_nullspace, 2) == 0
@@ -1749,7 +1743,12 @@ function _phase2_exact_solution(
 
     function phase2_start(nullspace_basis; match_relevant)
         affine_data = _numeric_affine_data(anchor, nullspace_basis, F)
+        rows, columns = size(nullspace_basis)
+        _log(opt, "Phase II: building $(rows)-by-$(columns) numeric affine basis")
+        basis_start = time_ns()
         numeric_basis = _numeric_nullspace!(affine_data)
+        basis_seconds = (time_ns() - basis_start) / 1.0e9
+        _log(opt, "Phase II: numeric affine basis ready in $(@sprintf("%.2f", basis_seconds)) s")
         coordinates = zeros(F, size(nullspace_basis, 2))
         if !use_phase1_numeric_center &&
            initial_point !== nothing &&

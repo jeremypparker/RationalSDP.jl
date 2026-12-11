@@ -738,17 +738,13 @@ function _independent_nullspace_columns(
     size(nullspace, 2) == 0 && return nullspace
     isempty(active_positions) && return zeros(ExactRational, size(nullspace, 1), 0)
 
-    reduced = nullspace[active_positions, :]
-    numeric_reduced = Matrix{F}(undef, size(reduced))
-    for column in axes(reduced, 2), row in axes(reduced, 1)
-        numeric_reduced[row, column] = F(reduced[row, column])
-    end
+    numeric_reduced = _to_working_array(F, view(nullspace, active_positions, :))
     for column in axes(numeric_reduced, 2)
         column_scale = norm(view(numeric_reduced, :, column))
         iszero(column_scale) && continue
         view(numeric_reduced, :, column) ./= column_scale
     end
-    factorization = qr(numeric_reduced, ColumnNorm())
+    factorization = qr!(numeric_reduced, ColumnNorm())
     diagonal = abs.(diag(factorization.R))
     rank_tolerance =
         isempty(diagonal) ? zero(F) :
@@ -1280,39 +1276,19 @@ function _numeric_affine_data(
     ::Type{F},
 ) where {F<:AbstractFloat}
     particular_numeric = _to_working_array(F, particular)
-    result = NumericAffineData{F}(particular_numeric, nullspace, nothing, nothing, nothing)
+    result = NumericAffineData{F}(particular_numeric, nullspace, nothing, nothing)
     _record_approximate_cache_memory!(:affine, result)
     return result
 end
 
-function _numeric_exact_nullspace!(numeric_affine::NumericAffineData{F}) where {F<:AbstractFloat}
-    if size(numeric_affine.exact_nullspace, 2) == 0
-        if numeric_affine.numeric_exact_nullspace === nothing
-            numeric_affine.numeric_exact_nullspace = Matrix{F}(undef, size(numeric_affine.exact_nullspace)...)
-            _record_approximate_cache_memory!(:affine, numeric_affine)
-        end
-        return numeric_affine.numeric_exact_nullspace
-    end
-    if numeric_affine.numeric_exact_nullspace === nothing
-        numeric_affine.numeric_exact_nullspace = _to_working_array(F, numeric_affine.exact_nullspace)
-        _record_approximate_cache_memory!(:affine, numeric_affine)
-    end
-    return numeric_affine.numeric_exact_nullspace
-end
-
 function _numeric_nullspace!(numeric_affine::NumericAffineData{F}) where {F<:AbstractFloat}
-    if size(numeric_affine.exact_nullspace, 2) == 0
-        if numeric_affine.numeric_phase2_basis === nothing
-            numeric_affine.numeric_phase2_basis = Matrix{F}(undef, size(numeric_affine.exact_nullspace)...)
-            _record_approximate_cache_memory!(:affine, numeric_affine)
-        end
-        return numeric_affine.numeric_phase2_basis
-    end
     if numeric_affine.numeric_phase2_basis === nothing
-        exact_numeric_nullspace = _numeric_exact_nullspace!(numeric_affine)
-        basis = Matrix{F}(I, size(exact_numeric_nullspace, 1), size(exact_numeric_nullspace, 2))
-        factor = qr(exact_numeric_nullspace)
-        lmul!(factor.Q, basis)
+        rows, columns = size(numeric_affine.exact_nullspace)
+        basis = Matrix{F}(I, rows, columns)
+        if columns > 0
+            # Reuse this QR to recover coordinates in the original exact basis.
+            lmul!(_nullspace_factor!(numeric_affine).Q, basis)
+        end
         numeric_affine.numeric_phase2_basis = basis
         _record_approximate_cache_memory!(:affine, numeric_affine)
     end
@@ -1322,7 +1298,9 @@ end
 function _nullspace_factor!(numeric_affine::NumericAffineData{F}) where {F<:AbstractFloat}
     size(numeric_affine.exact_nullspace, 2) == 0 && return nothing
     if numeric_affine.nullspace_factor === nothing
-        numeric_affine.nullspace_factor = qr(_numeric_exact_nullspace!(numeric_affine))
+        numeric_nullspace = _to_working_array(F, numeric_affine.exact_nullspace)
+        numeric_affine.nullspace_factor = qr!(numeric_nullspace)
+        _record_approximate_cache_memory!(:affine, numeric_affine)
     end
     return numeric_affine.nullspace_factor
 end

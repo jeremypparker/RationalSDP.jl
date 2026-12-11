@@ -354,15 +354,16 @@ function _optimize_impl!(opt::Optimizer{T}) where {T}
         phase2_fallback_used = false
         if size(nullspace, 2) > 0 && any(!iszero, problem.objective_vector_min)
             try
-                phase2_result = _phase2_exact_solution(
-                    opt,
-                    problem,
-                    anchor,
-                    barrier_dim,
-                    F;
-                    initial_point = phase2_initial_point,
-                    subtitle = "Objective path-following",
-                )
+                phase2_type = _phase2_float_type(opt.settings)
+                phase2_result = _with_float_precision(phase2_type, opt.settings.working_precision, function (F2)
+                    initial_point = phase2_initial_point === nothing ? nothing :
+                                    _to_working_array(F2, phase2_initial_point)
+                    return _phase2_exact_solution(
+                        opt, problem, anchor, barrier_dim, F2;
+                        initial_point,
+                        subtitle = "Objective path-following",
+                    )
+                end)
                 x_exact = phase2_result.x_exact
                 phase2_termination_reason = phase2_result.termination_reason
                 phase2_fallback_used = hasproperty(phase2_result, :hypatia_fallback_used) &&

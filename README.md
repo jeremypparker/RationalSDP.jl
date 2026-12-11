@@ -275,6 +275,7 @@ The full set of optimizer attributes is:
 - `max_iterations`
 - `phase1_outer_iterations`
 - `phase2_outer_iterations`
+- `phase2_float_type` (default `auto`)
 - `phase2_hypatia_fallback` (default `true`)
 - `phase1_backend`
 - `phase1_hypatia_float_type`
@@ -482,11 +483,13 @@ to the facial-reduction cache or used as an infeasibility certificate.
 The default working type is `Float64x2`. `Float64` is faster but less robust;
 `BigFloat` is slower but can help on ill-conditioned models. MultiFloats.jl v3
 scalar types are also accepted, for example `Float64x2`, `Float64x3`, and
-`Float64x4` via type values or optimizer-attribute strings.
+`Float64x4` via type values or optimizer-attribute strings. Set `phase2_float_type`
+to `Float64` to use BLAS for the objective search while retaining the configured
+precision for Phase I. Phase II still recovers and validates a rational solution.
 The configured working, Phase-I, and facial-reduction types are also used for
 numerical rank selection, cache reconstruction, and PSD sieve screening.
 Choosing a type other than `Float64` never silently downgrades a large problem
-to `Float64`; the Phase-I and facial-reduction `auto` settings inherit the
+to `Float64`; the Phase-I, Phase-II, and facial-reduction `auto` settings inherit the
 chosen working type.
 
 Hypatia Phase I tolerance attributes use negative values to leave Hypatia's
@@ -527,8 +530,8 @@ termination status.
 
 If native Phase II centering reaches a Newton or line-search limit, the default
 `phase2_hypatia_fallback=true` retries objective optimization with Hypatia's
-primal-dual method at the working precision. This helps when weakly penalized
-cone directions grow during primal centering. The fallback uses the same SDP
+primal-dual method at the configured Phase II precision. This helps when weakly
+penalized cone directions grow during primal centering. The fallback uses the same SDP
 and the original Phase I center. Its candidate still undergoes exact rational
 recovery and validation. A fallback is reported optimal only when numerical
 stationarity and the gap of the recovered exact point meet the configured

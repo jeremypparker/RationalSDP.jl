@@ -127,11 +127,13 @@ function _with_facial_reduction_statistics(f::Function, stats::FacialReductionSt
     end
 end
 
+_approximate_cache_bytes(value) = Base.summarysize(value)
+
 function _record_approximate_cache_memory!(kind::Symbol, value)
     stats = _current_facial_reduction_statistics()
     stats isa FacialReductionStatistics || return
     bytes = try
-        Base.summarysize(value)
+        _approximate_cache_bytes(value)
     catch
         0
     end
@@ -242,6 +244,7 @@ Base.@kwdef mutable struct Settings
     phase1_outer_iterations::Int = 100
     phase2_outer_iterations::Int = 24
     phase2_hypatia_fallback::Bool = true
+    phase2_float_type::DataType = AbstractFloat
     phase1_backend::Symbol = :hypatia
     phase1_hypatia_float_type::DataType = AbstractFloat
     phase1_hypatia_syssolver::Symbol = :auto
@@ -403,9 +406,16 @@ end
 mutable struct NumericAffineData{F}
     particular::Vector{F}
     exact_nullspace::Matrix{ExactRational}
-    numeric_exact_nullspace::Union{Nothing,Matrix{F}}
     numeric_phase2_basis::Union{Nothing,Matrix{F}}
     nullspace_factor::Any
+end
+
+function _approximate_cache_bytes(affine::NumericAffineData)
+    # Include the exact basis array's storage without visiting its BigInt
+    # entries on every update. Its values belong to the exact affine model.
+    return sizeof(affine.exact_nullspace) + Base.summarysize((
+        affine.particular, affine.numeric_phase2_basis, affine.nullspace_factor,
+    ))
 end
 
 struct Phase1HypatiaAttempt{F<:AbstractFloat}
@@ -890,6 +900,13 @@ function _working_float_type(settings::Settings)
     return F
 end
 
+function _phase2_float_type(settings::Settings)
+    F = settings.phase2_float_type
+    F === AbstractFloat && return _working_float_type(settings)
+    F <: AbstractFloat || error("phase2_float_type must be a subtype of AbstractFloat or `auto`.")
+    return F
+end
+
 function _phase1_backend(settings::Settings)
     backend = settings.phase1_backend
     backend in (:hypatia, :native) || error("phase1_backend must be :hypatia or :native.")
@@ -1052,6 +1069,7 @@ function _validate_settings(settings::Settings)
         throw(ArgumentError("exact_refinement_bisections must be nonnegative."))
 
     _working_float_type(settings)
+    _phase2_float_type(settings)
     _phase1_backend(settings)
     _phase1_hypatia_float_type(settings)
     _phase1_hypatia_syssolver(settings)
@@ -1100,6 +1118,8 @@ function _validate_settings(settings::Settings)
 end
 
 function _to_working_float(::Type{F}, x::Rational) where {F<:AbstractFloat}
+    iszero(x) && return zero(F)
+    isone(x) && return one(F)
     # Converting numerator and denominator separately can overflow to Inf/Inf
     # for perfectly moderate rational values produced by exact recovery. Use
     # BigFloat for the division so conversion depends on the rational's value,
@@ -1432,6 +1452,7 @@ function MOI.get(
     attr::MOI.RawOptimizerAttribute,
 )
     symbol = _setting_symbol(attr.name)
+    symbol === :phase2_float_type && return _phase2_float_type(opt.settings)
     symbol === :phase1_hypatia_float_type && return _phase1_hypatia_float_type(opt.settings)
     symbol === :facial_reduction_float_type && return _facial_reduction_float_type(opt.settings)
     return getfield(opt.settings, symbol)

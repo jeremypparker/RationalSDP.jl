@@ -3,6 +3,7 @@ include("slowtest_helpers.jl")
 include("affine_column_ordering_tests.jl")
 include("orthogonal_conditioning_tests.jl")
 include("solver_recovery_regressions.jl")
+include("phase2_numerics_tests.jl")
 
 @testset "RationalSDP JuMP integration" begin
     @testset "Optimizer metadata" begin

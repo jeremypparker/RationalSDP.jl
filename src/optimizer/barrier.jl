@@ -312,6 +312,74 @@ function _barrier_value_grad_hess(
     return value, grad, hess
 end
 
+function _add_phase2_gram!(hess::Matrix{F}, directions::Matrix{F}) where {F<:AbstractFloat}
+    mul!(hess, transpose(directions), directions, one(F), one(F))
+    return
+end
+
+function _add_phase2_gram!(
+    hess::Matrix{F}, directions::Matrix{F},
+) where {F<:Union{Float32,Float64}}
+    # The Newton system uses Hermitian's upper triangle.
+    BLAS.syrk!('U', 'T', one(F), directions, one(F), hess)
+    return
+end
+
+function _phase2_barrier_derivatives(
+    x::Vector{F},
+    basis::Matrix{F},
+    numeric_blocks::Vector{NumericBlock},
+    positive_scalars::Vector{Int};
+    compute_hessian::Bool = true,
+) where {F<:AbstractFloat}
+    value = zero(F)
+    grad = zeros(F, length(x))
+    dimension = size(basis, 2)
+    hess = compute_hessian ? zeros(F, dimension, dimension) : nothing
+    sqrt_two = sqrt(F(2))
+    for numeric_block in numeric_blocks
+        block = numeric_block.structure
+        factor = cholesky(Hermitian(_vector_to_matrix(x, block)))
+        L = factor.L
+        value -= 2 * sum(log, diag(L))
+        inverse_matrix = inv(factor)
+        positions = block.global_positions
+        for (position, (i, j)) in zip(positions, block.local_positions)
+            grad[position] += _barrier_gradient_entry(inverse_matrix, i, j)
+        end
+        if hess !== nothing
+            # For X = L*L', the Hessian entry for directions D and E is
+            # the Frobenius inner product of L\D/L' and L\E/L'.
+            triangle = _triangle_positions(block.size)
+            whitened = Matrix{F}(undef, length(triangle), dimension)
+            direction = zeros(F, block.size, block.size)
+            for column in axes(basis, 2)
+                fill!(direction, zero(F))
+                for (local_index, (i, j)) in enumerate(block.local_positions)
+                    entry = basis[positions[local_index], column]
+                    direction[i, j] = direction[j, i] = entry
+                end
+                ldiv!(L, direction)
+                rdiv!(direction, transpose(L))
+                for (local_index, (i, j)) in enumerate(triangle)
+                    whitened[local_index, column] =
+                        i == j ? direction[i, j] : sqrt_two * direction[i, j]
+                end
+            end
+            _add_phase2_gram!(hess, whitened)
+        end
+    end
+    for index in positive_scalars
+        inverse_slack = inv(x[index])
+        value -= log(x[index])
+        grad[index] -= inverse_slack
+    end
+    if hess !== nothing && !isempty(positive_scalars)
+        _add_phase2_gram!(hess, basis[positive_scalars, :] ./ x[positive_scalars])
+    end
+    return value, grad, hess
+end
+
 function _strictly_interior_numeric(
     x::Vector{F},
     numeric_blocks::Vector{NumericBlock},
