@@ -4,6 +4,7 @@ include("affine_column_ordering_tests.jl")
 include("orthogonal_conditioning_tests.jl")
 include("solver_recovery_regressions.jl")
 include("phase2_numerics_tests.jl")
+include("constraint_results_tests.jl")
 
 @testset "RationalSDP JuMP integration" begin
     @testset "Optimizer metadata" begin
@@ -371,8 +372,11 @@ include("phase2_numerics_tests.jl")
         B = T[2 1; 0 3; 4 5]
         C = fill(T(7), 2, 2)
         C0 = copy(C)
+        method = which(LinearAlgebra.mul!, (Matrix{T}, Matrix{T}, Matrix{T}, T, T))
+        @test method.module !== RationalSDP
+        @test RationalSDP._dense_product(A, B) == A * B
 
-        LinearAlgebra.mul!(C, A, B, T(2), T(-1))
+        RationalSDP._multifloat_mul!(C, A, B, T(2), T(-1))
         expected = Matrix{T}(undef, 2, 2)
         for j in axes(expected, 2), i in axes(expected, 1)
             value = zero(T)
@@ -385,7 +389,7 @@ include("phase2_numerics_tests.jl")
 
         Cview_parent = fill(T(-1), 4, 4)
         Cview = @view Cview_parent[1:3, 1:3]
-        LinearAlgebra.mul!(Cview, A', A, true, false)
+        RationalSDP._multifloat_mul!(Cview, A', A, true, false)
         expected_gram = Matrix{T}(undef, 3, 3)
         for j in axes(expected_gram, 2), i in axes(expected_gram, 1)
             value = zero(T)
@@ -401,7 +405,7 @@ include("phase2_numerics_tests.jl")
         B_large = fill(T(-0.75), n, n)
         C_large = fill(T(3), n, n)
         C_large_original = copy(C_large)
-        LinearAlgebra.mul!(C_large, A_large, B_large, T(2), T(-1))
+        RationalSDP._multifloat_mul!(C_large, A_large, B_large, T(2), T(-1))
         expected_large = fill(T(2) * T(n) * T(1.25) * T(-0.75), n, n)
         expected_large .-= C_large_original
         error_large = maximum(abs, C_large - expected_large)
@@ -409,7 +413,7 @@ include("phase2_numerics_tests.jl")
         @test error_large <= T(100) * eps(T) * scale_large
 
         if Threads.nthreads() > 1
-            # The internal threaded loops must remain usable when mul! itself
+            # The internal threaded loops must remain usable when the kernel
             # is called from an already-threaded region.
             n_nested = 32
             A_nested = fill(T(1), n_nested, n_nested)
@@ -417,12 +421,38 @@ include("phase2_numerics_tests.jl")
             results = Vector{Tuple{T,T}}(undef, min(Threads.nthreads(), 4))
             Threads.@threads :dynamic for index in eachindex(results)
                 C_nested = zeros(T, n_nested, n_nested)
-                LinearAlgebra.mul!(C_nested, A_nested, B_nested, true, false)
+                RationalSDP._multifloat_mul!(C_nested, A_nested, B_nested, true, false)
                 C_scaled = fill(T(3), n_nested, n_nested)
-                LinearAlgebra.mul!(C_scaled, A_nested, B_nested, false, T(2))
+                RationalSDP._multifloat_mul!(C_scaled, A_nested, B_nested, false, T(2))
                 results[index] = (C_nested[1, 1], C_scaled[1, 1])
             end
             @test all(result == (T(2 * n_nested), T(6)) for result in results)
+        end
+    end
+
+    @testset "Live progress controls native iteration output" begin
+        model = rational_model(Rational{BigInt})
+        unset_silent(model)
+        set_optimizer_attribute(model, "working_float_type", Float64)
+        set_optimizer_attribute(model, "phase1_backend", :native)
+        set_optimizer_attribute(model, "phase2_outer_iterations", 1)
+        set_optimizer_attribute(model, "verbose_newton", true)
+        @variable(model, 0 <= x <= 1)
+        @objective(model, Min, x)
+        for live in (false, true)
+            set_optimizer_attribute(model, "live_progress", live)
+            output = mktemp() do _, io
+                redirect_stdout(io) do
+                    optimize!(model)
+                end
+                seekstart(io)
+                read(io, String)
+            end
+            @test primal_status(model) == MOI.FEASIBLE_POINT
+            @test occursin("Solve summary", output)
+            @test occursin("Penalty", output) == live
+            @test occursin("Objective path-following", output) == live
+            @test occursin("phase I newton", output) == live
         end
     end
 

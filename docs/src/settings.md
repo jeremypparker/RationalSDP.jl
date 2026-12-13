@@ -114,9 +114,9 @@ final tolerance. Exact checks use no numerical tolerance.
 | Attribute | Type | Default | Effect |
 |:--|:--|:--|:--|
 | `verbose` | `Bool` | `true` | Print progress unless MOI silence is enabled with `set_silent(model)`. |
-| `verbose_newton` | `Bool` | `false` | Include native Newton iteration details in verbose output. |
+| `verbose_newton` | `Bool` | `false` | Include native Newton details when both `verbose` and `live_progress` are enabled. |
 | `inner_log_frequency` | `Int` | `10` | Positive interval between Newton log entries after the first iteration. |
-| `live_progress` | `Bool` | `true` | Currently has no effect on solver output. |
+| `live_progress` | `Bool` | `true` | Show native iteration tables and Hypatia iteration output when verbose. Set to `false` to retain summaries and diagnostics without iteration output. |
 | `phase1_candidate_diagnostics` | `Bool` | `false` | Log numerical scalar margins and PSD spectra without rationalizing kernels or checking certificates. |
 | `phase1_stop_after_candidate_diagnostics` | `Bool` | `false` | Stop the Hypatia attempt before exact recovery, even if diagnostic printing is off. Use only to investigate a candidate. |
 | `phase1_exact_recovery_diagnostics` | `Bool` | `false` | Trace rational recovery and exact positive-definiteness checks. |

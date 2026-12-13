@@ -1,19 +1,21 @@
 # Single-parameter searches
 
-Some bilinear constraints become affine when one variable is fixed.
+Some quadratic constraints become affine when one variable is fixed.
 RationalSDP can bisect an interval of parameter values if feasibility is
 monotone. Establish this property before you solve.
 
 - Minimize or maximize the parameter alone, with coefficient one and no offset.
 - Give it finite lower and upper variable bounds.
-- Pair every quadratic term with the parameter and a **different** variable.
+- Every quadratic term must contain the parameter, possibly twice.
   The remaining fixed-parameter problem must be a supported affine SDP.
 - For minimization, increasing the parameter must preserve feasibility.
   For maximization, decreasing it must preserve feasibility.
 
-!!! warning "Squared parameters"
-    Avoid `gamma^2` in scalar and PSD constraints. The current implementation
-    can double its coefficient and report a point that violates the model.
+For example, `gamma^2 >= 1` is monotone on `[0, 2]`, but its feasible
+set on `[-2, 2]` has two disjoint pieces. For scalar and PSD constraints
+JuMP handles the coefficient convention automatically. When constructing
+MOI functions directly, use a diagonal coefficient of `2a` for `a*gamma^2`
+and an off-diagonal coefficient of `a` for `a*gamma*x`.
 
 ## A scalar constraint
 

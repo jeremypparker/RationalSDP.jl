@@ -1,9 +1,7 @@
 # Quasi-convex one-parameter optimization.
 #
-# This path handles models where the JuMP objective variable multiplies other
-# variables in PSD constraints. For a fixed objective value, the model is an
-# ordinary SDP, so RationalSDP can solve the explicit optimization by bisection
-# over that objective variable.
+# Fixing the objective variable turns its squares into constants and its
+# products with other variables into affine terms in scalar or PSD constraints.
 
 struct QuasiconvexParameterData{T<:Real}
     parameter::MOI.VariableIndex
@@ -227,7 +225,6 @@ function _populate_from_quasiconvex_child!(
         opt.variable_primal[variable] = _to_output_type(T, original_point[index])
     end
     opt.variable_primal[data.parameter] = objective_value
-    _populate_constraint_results!(opt, problem, original_point)
     opt.objective_value = objective_value
     opt.termination_status = termination_status
     opt.primal_status = MOI.FEASIBLE_POINT
@@ -700,8 +697,13 @@ function _instantiate_fixed_parameter_problem(
     for patch in template.coefficient_patches
         A[patch.row, patch.column] += patch.coefficient * fixed_exact
     end
-    for patch in template.rhs_quadratic_patches
-        b[patch.row] -= patch.coefficient * fixed_exact * fixed_exact
+    if !isempty(template.rhs_quadratic_patches)
+        # MOI represents the quadratic part as x'Qx/2. Only diagonal terms
+        # need the factor of one half, for both scalar and PSD constraints.
+        half_square = fixed_exact^2 / 2
+        for patch in template.rhs_quadratic_patches
+            b[patch.row] -= patch.coefficient * half_square
+        end
     end
 
     blocks, A, b, early_pruned_directions =
@@ -992,7 +994,7 @@ end
 function _unsupported_quadratic_message()
     return (
         "RationalSDP only supports quadratic constraints for " *
-        "one-parameter quasi-convex optimization: the model must minimize a " *
+        "one-parameter quasi-convex optimization: the model must minimize or maximize a " *
         "single scalar objective variable with finite lower and upper bounds, " *
         "and every quadratic term in each quadratic constraint must contain that " *
         "objective variable. General quadratic SDP constraints are not supported."

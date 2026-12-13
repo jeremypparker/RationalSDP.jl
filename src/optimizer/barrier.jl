@@ -184,7 +184,7 @@ function _apply_block_regularized_inverse!(
     rhs_matrix = _dual_vector_to_matrix(rhs, block)
     Q = cache.eigenvectors
     λ = cache.eigenvalues
-    transformed_rhs = transpose(Q) * rhs_matrix * Q
+    transformed_rhs = _dense_product(_dense_product(transpose(Q), rhs_matrix), Q)
     transformed_solution = similar(transformed_rhs)
     @inbounds for j in axes(transformed_rhs, 2)
         for i in axes(transformed_rhs, 1)
@@ -192,7 +192,7 @@ function _apply_block_regularized_inverse!(
                 transformed_rhs[i, j] / (inv(λ[i] * λ[j]) + center_weight)
         end
     end
-    solution_matrix = Q * transformed_solution * transpose(Q)
+    solution_matrix = _dense_product(_dense_product(Q, transformed_solution), transpose(Q))
     _matrix_to_vector!(destination, solution_matrix, block)
     return destination
 end
@@ -310,6 +310,11 @@ function _barrier_value_grad_hess(
     end
 
     return value, grad, hess
+end
+
+function _add_phase2_gram!(hess::Matrix{F}, directions::Matrix{F}) where {F<:MultiFloat}
+    _multifloat_mul!(hess, transpose(directions), directions, true, true)
+    return
 end
 
 function _add_phase2_gram!(hess::Matrix{F}, directions::Matrix{F}) where {F<:AbstractFloat}

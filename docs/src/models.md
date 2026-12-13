@@ -68,8 +68,8 @@ For direct MOI code, install `MathOptInterface`, then use
 | `DUAL_INFEASIBLE` | With no remaining cone, an affine nullspace direction makes the objective unbounded. |
 | `OTHER_ERROR` | Unrecognized Phase II stopping reason. |
 
-After a solve by affine elimination, direct `MOI.ConstraintPrimal` queries
-can fail. Evaluate the affine expression from variable values in that case.
+`MOI.ConstraintPrimal` evaluates the original constraint function from
+the returned variable values on demand, including after affine elimination.
 
 Before solving, the status is `OPTIMIZE_NOT_CALLED`. Each solve clears prior
 results and returns at most one primal point. A failed exact check or

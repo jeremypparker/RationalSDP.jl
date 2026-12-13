@@ -35,21 +35,16 @@ function _newton_phase1!(
 ) where {F<:AbstractFloat}
     settings = numeric_settings
     center_weight = settings.phase1_center_weight
-    use_iterative_linear_solver =
-        settings.iterative_linear_solver && length(x) >= settings.iterative_solver_min_dimension
     for iteration in 1:settings.max_iterations
-        barrier_value = zero(F)
-        barrier_grad = zeros(F, length(x))
-        barrier_hess = nothing
-        barrier_caches = PSDBarrierCache{F}[]
-        if use_iterative_linear_solver
+        # The Schur method skips the dense normal matrix entirely.
+        if AtA === nothing
             barrier_value, barrier_grad, _, barrier_caches = _barrier_value_grad_diag(
                 x,
                 numeric_blocks,
                 problem.positive_scalars,
             )
         else
-            barrier_value, barrier_grad, barrier_hess = _barrier_value_grad_hess(
+            barrier_value, barrier_grad, hess = _barrier_value_grad_hess(
                 x,
                 numeric_blocks,
                 problem.positive_scalars,
@@ -58,20 +53,19 @@ function _newton_phase1!(
         end
         residual = A_big * x - b_big
         deviation = x - center
-        residual_norm = _max_abs(residual)
         value = barrier_value + penalty * dot(residual, residual) / 2 + center_weight * dot(deviation, deviation) / 2
         grad = barrier_grad + penalty * (At_big * residual) + center_weight * deviation
         grad_norm = _max_abs(grad)
-        if iteration == 1 || iteration % settings.inner_log_frequency == 0
-            _log_newton(
+        if _show_newton(opt, iteration)
+            _log(
                 opt,
-                "phase I newton $(iteration): residual=$(_format_metric(residual_norm)), grad=$(_format_metric(grad_norm))",
+                "phase I newton $(iteration): residual=$(_format_metric(_max_abs(residual))), grad=$(_format_metric(grad_norm))",
             )
         end
         if grad_norm <= settings.gradient_tolerance
             return x
         end
-        if use_iterative_linear_solver
+        if AtA === nothing
             direction = _schur_phase1_direction(
                 opt,
                 grad,
@@ -84,7 +78,7 @@ function _newton_phase1!(
                 center_weight,
             )
         else
-            hess = barrier_hess + something(AtA, At_big * A_big) * penalty
+            hess .+= AtA .* penalty
             for diagonal in 1:length(x)
                 hess[diagonal, diagonal] += center_weight
             end
@@ -1013,7 +1007,7 @@ function _phase1_hypatia_anchor_once(
         tolerance_kwargs = _phase1_hypatia_tolerance_kwargs(opt.settings, HF)
         solver = Hypatia.Solvers.Solver{HF}(
             ;
-            verbose = !opt.silent && opt.settings.verbose,
+            verbose = _show_progress(opt),
             iter_limit = opt.settings.phase1_hypatia_iter_limit,
             tolerance_kwargs...,
             preprocess = preprocess,
@@ -1346,7 +1340,7 @@ function _phase1_anchor_attempt(
             _to_working_array(F, problem.A)
         At_big = transpose(A_big)
         b_big = _to_working_array(F, problem.b)
-        AtA_big = use_iterative_phase1 ? nothing : At_big * A_big
+        AtA_big = use_iterative_phase1 ? nothing : _dense_product(At_big, A_big)
         x = _phase1_seed_point(
             nothing,
             problem,
@@ -1357,17 +1351,19 @@ function _phase1_anchor_attempt(
         phase1_center = copy(x)
         penalty = numeric_settings.initial_penalty
 
-        phase1_columns = ["Iter", "Penalty", "Residual", "Barrier", "Time (s)"]
-        phase1_alignments = vcat([:left], fill(:right, length(phase1_columns) - 1))
-        phase1_widths = _phase_table_widths(phase1_columns, opt.settings.phase1_outer_iterations)
-        _log_table_header(
-            opt,
-            "Phase I",
-            phase1_columns,
-            phase1_widths;
-            subtitle = "Feasibility search",
-        )
-        phase1_start_time = time_ns()
+        show_progress = _show_progress(opt)
+        if show_progress
+            phase1_columns = ["Iter", "Penalty", "Residual", "Barrier", "Time (s)"]
+            phase1_alignments = vcat([:left], fill(:right, length(phase1_columns) - 1))
+            phase1_widths = _phase_table_widths(phase1_columns, opt.settings.phase1_outer_iterations)
+            _log_table_header(
+                opt,
+                "Phase I",
+                phase1_columns,
+                phase1_widths;
+                subtitle = "Feasibility search",
+            )
+        end
         last_phase1_recovery_probe = nothing
         last_phase1_residual = typemax(F)
         for outer_iteration in 1:opt.settings.phase1_outer_iterations
@@ -1386,20 +1382,17 @@ function _phase1_anchor_attempt(
             )
             residual = _max_abs(A_big * x - b_big)
             last_phase1_residual = residual
-            barrier_value, _, _ = _barrier_value_grad_hess(
-                x,
-                numeric_blocks,
-                problem.positive_scalars,
-                numeric_settings,
-            )
-            phase1_row = [
-                string(outer_iteration),
-                _format_metric(penalty),
-                _format_metric(residual),
-                _format_metric(barrier_value),
-                @sprintf("%.2f", (time_ns() - phase1_start_time) / 1.0e9),
-            ]
-            _log_table_row(opt, phase1_row, phase1_widths, phase1_alignments)
+            if show_progress
+                barrier_value = _barrier_value_only(x, numeric_blocks, problem.positive_scalars)
+                phase1_row = [
+                    string(outer_iteration),
+                    _format_metric(penalty),
+                    _format_metric(residual),
+                    _format_metric(barrier_value),
+                    @sprintf("%.2f", (time_ns() - phase1_start_time) / 1.0e9),
+                ]
+                _log_table_row(opt, phase1_row, phase1_widths, phase1_alignments)
+            end
             if _should_attempt_phase1_recovery(
                 residual,
                 outer_iteration,
@@ -1460,8 +1453,8 @@ function _newton_phase2!(
         grad_norm = _max_abs(grad_z)
         grad_scale = max(one(F), _max_abs(objective_grad_z), _max_abs(barrier_grad_z))
         relative_grad_norm = grad_norm / grad_scale
-        if iteration == 1 || iteration % settings.inner_log_frequency == 0
-            _log_newton(
+        if _show_newton(opt, iteration)
+            _log(
                 opt,
                 "phase II newton $(iteration): relative_grad=$(_format_metric(relative_grad_norm))",
             )
@@ -1627,7 +1620,7 @@ function _phase2_hypatia_search(
     label = direct ? "Phase II Hypatia" : "Phase II Hypatia fallback"
     _log(opt, "$label: starting primal-dual objective search")
     solver = Hypatia.Solvers.Solver{F}(
-        ; verbose = !opt.silent && opt.settings.verbose,
+        ; verbose = _show_progress(opt),
         iter_limit = opt.settings.max_iterations,
         # Hypatia's relative test uses the objective without its affine offset.
         tol_rel_opt = gap_tolerance / max(one(F), abs(offset)),
@@ -1844,17 +1837,20 @@ function _phase2_exact_solution(
     end
     barrier_parameter = one(F)
 
-    phase2_columns = ["Iter", "Mu", "Objective", "Gap", "Time (s)"]
-    phase2_alignments = vcat([:left], fill(:right, length(phase2_columns) - 1))
-    phase2_widths = _phase_table_widths(phase2_columns, opt.settings.phase2_outer_iterations)
-    _log_table_header(
-        opt,
-        "Phase II",
-        phase2_columns,
-        phase2_widths;
-        subtitle = subtitle,
-    )
-    phase2_start_time = time_ns()
+    show_progress = _show_progress(opt)
+    if show_progress
+        phase2_columns = ["Iter", "Mu", "Objective", "Gap", "Time (s)"]
+        phase2_alignments = vcat([:left], fill(:right, length(phase2_columns) - 1))
+        phase2_widths = _phase_table_widths(phase2_columns, opt.settings.phase2_outer_iterations)
+        _log_table_header(
+            opt,
+            "Phase II",
+            phase2_columns,
+            phase2_widths;
+            subtitle = subtitle,
+        )
+        phase2_start_time = time_ns()
+    end
     last_barrier_parameter = barrier_parameter
     last_gap_bound = _to_working_float(F, barrier_dim) / barrier_parameter
     termination_reason = :outer_iteration_limit
@@ -1873,22 +1869,24 @@ function _phase2_exact_solution(
             numeric_settings,
         )
         z = newton_result.z
-        x_trial = x0 + N_big * z
         best_trial = x0 + N_big * newton_result.best_z
         if dot(c_big, best_trial) < dot(c_big, best_x_numeric)
             best_x_numeric = best_trial
         end
-        approximate_objective = dot(c_big, x_trial) + _to_working_float(F, problem.objective_constant_raw)
         gap_bound = newton_result.converged ? _to_working_float(F, barrier_dim) / barrier_parameter : F(Inf)
         last_gap_bound = gap_bound
-        phase2_row = [
-            string(outer_iteration),
-            _format_metric(barrier_parameter),
-            _format_metric(approximate_objective),
-            isfinite(gap_bound) ? _format_metric(gap_bound) : "--",
-            @sprintf("%.2f", (time_ns() - phase2_start_time) / 1.0e9),
-        ]
-        _log_table_row(opt, phase2_row, phase2_widths, phase2_alignments)
+        if show_progress
+            x_trial = x0 + N_big * z
+            approximate_objective = dot(c_big, x_trial) + _to_working_float(F, problem.objective_constant_raw)
+            phase2_row = [
+                string(outer_iteration),
+                _format_metric(barrier_parameter),
+                _format_metric(approximate_objective),
+                isfinite(gap_bound) ? _format_metric(gap_bound) : "--",
+                @sprintf("%.2f", (time_ns() - phase2_start_time) / 1.0e9),
+            ]
+            _log_table_row(opt, phase2_row, phase2_widths, phase2_alignments)
+        end
         if !newton_result.converged
             termination_reason = newton_result.reason
             _log(

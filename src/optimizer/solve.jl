@@ -1,126 +1,5 @@
 # Top-level solve orchestration and primal result reporting.
 
-function _constraint_primal_value(
-    func::MOI.ScalarAffineFunction{T},
-    variable_primal::Dict{MOI.VariableIndex,T},
-) where {T}
-    value = func.constant
-    for term in func.terms
-        value += term.coefficient * variable_primal[term.variable]
-    end
-    return value
-end
-
-function _constraint_primal_value(
-    func::MOI.ScalarQuadraticFunction{T},
-    variable_primal::Dict{MOI.VariableIndex,T},
-) where {T}
-    value = func.constant
-    for term in func.affine_terms
-        value += term.coefficient * variable_primal[term.variable]
-    end
-    for term in func.quadratic_terms
-        value +=
-            term.coefficient *
-            variable_primal[term.variable_1] *
-            variable_primal[term.variable_2]
-    end
-    return value
-end
-
-function _constraint_primal_value(
-    func::MOI.VectorQuadraticFunction{T},
-    variable_primal::Dict{MOI.VariableIndex,T},
-) where {T}
-    values = copy(func.constants)
-    for term in func.affine_terms
-        values[term.output_index] +=
-            term.scalar_term.coefficient * variable_primal[term.scalar_term.variable]
-    end
-    for term in func.quadratic_terms
-        scalar_term = term.scalar_term
-        values[term.output_index] +=
-            scalar_term.coefficient *
-            variable_primal[scalar_term.variable_1] *
-            variable_primal[scalar_term.variable_2]
-    end
-    return values
-end
-
-function _constraint_primal_value(
-    func::MOI.VectorAffineFunction{T},
-    variable_primal::Dict{MOI.VariableIndex,T},
-) where {T}
-    values = copy(func.constants)
-    for term in func.terms
-        values[term.output_index] +=
-            term.scalar_term.coefficient * variable_primal[term.scalar_term.variable]
-    end
-    return values
-end
-
-function _populate_constraint_results!(
-    opt::Optimizer{T},
-    problem::ProblemData,
-    x_exact::Vector{ExactRational},
-) where {T<:Real}
-    scalar_constraint_types = (
-        (MOI.ScalarAffineFunction{T}, MOI.EqualTo{T}),
-        (MOI.ScalarAffineFunction{T}, MOI.GreaterThan{T}),
-        (MOI.ScalarAffineFunction{T}, MOI.LessThan{T}),
-        (MOI.ScalarAffineFunction{T}, MOI.Interval{T}),
-        (MOI.ScalarQuadraticFunction{T}, MOI.EqualTo{T}),
-        (MOI.ScalarQuadraticFunction{T}, MOI.GreaterThan{T}),
-        (MOI.ScalarQuadraticFunction{T}, MOI.LessThan{T}),
-        (MOI.ScalarQuadraticFunction{T}, MOI.Interval{T}),
-        (MOI.VariableIndex, MOI.EqualTo{T}),
-        (MOI.VariableIndex, MOI.GreaterThan{T}),
-        (MOI.VariableIndex, MOI.LessThan{T}),
-        (MOI.VariableIndex, MOI.Interval{T}),
-    )
-
-    for (F, S) in scalar_constraint_types
-        for ci in MOI.get(opt.storage, MOI.ListOfConstraintIndices{F,S}())
-            func = MOI.get(opt.storage, MOI.ConstraintFunction(), ci)
-            primal_value =
-                func isa MOI.VariableIndex ?
-                opt.variable_primal[func] :
-                _constraint_primal_value(func, opt.variable_primal)
-            opt.constraint_primal[ci] = primal_value
-        end
-    end
-
-    for ci in MOI.get(
-        opt.storage,
-        MOI.ListOfConstraintIndices{
-            MOI.VectorOfVariables,
-            MOI.PositiveSemidefiniteConeTriangle,
-        }(),
-    )
-        func = MOI.get(opt.storage, MOI.ConstraintFunction(), ci)
-        opt.constraint_primal[ci] = [opt.variable_primal[variable] for variable in func.variables]
-    end
-
-    for ci in MOI.get(
-        opt.storage,
-        MOI.ListOfConstraintIndices{
-            MOI.VectorAffineFunction{T},
-            MOI.PositiveSemidefiniteConeTriangle,
-        }(),
-    )
-        func = MOI.get(opt.storage, MOI.ConstraintFunction(), ci)
-        opt.constraint_primal[ci] = _constraint_primal_value(func, opt.variable_primal)
-    end
-
-    for (ci, func) in opt.scalar_quadratic_functions
-        opt.constraint_primal[ci] = _constraint_primal_value(func, opt.variable_primal)
-    end
-    for (ci, func) in opt.quadratic_psd_functions
-        opt.constraint_primal[ci] = _constraint_primal_value(func, opt.variable_primal)
-    end
-    return
-end
-
 function MOI.optimize!(opt::Optimizer{T}) where {T}
     stats = FacialReductionStatistics()
     opt.facial_reduction_statistics = stats
@@ -213,30 +92,8 @@ function _optimize_impl!(opt::Optimizer{T}) where {T}
 
         particular, nullspace = problem.affine
         barrier_dim = _barrier_dimension(problem)
-        if barrier_dim == 0 && size(nullspace, 2) == 0
-            original_point = _lift_original_solution(problem, particular)
-            feasibility = _exact_primal_feasibility(original_problem, original_point)
-            feasibility.ok || begin
-                opt.termination_status = MOI.NUMERICAL_ERROR
-                opt.primal_status = MOI.NO_SOLUTION
-                opt.raw_status = "Exact validation against the original SDP failed: $(feasibility.reason)"
-                opt.solve_time_sec = (time_ns() - start_time) / 1.0e9
-                return
-            end
-            objective_value = _exact_objective_value(original_problem, original_point)
-            for (index, variable) in enumerate(problem.original_variables)
-                opt.variable_primal[variable] = _to_output_type(T, original_point[index])
-            end
-            opt.objective_value = _to_output_type(T, objective_value)
-            opt.termination_status = MOI.OPTIMAL
-            opt.primal_status = MOI.FEASIBLE_POINT
-            opt.dual_status = MOI.NO_SOLUTION
-            opt.raw_status = "Solved by affine elimination"
-            opt.result_count = 1
-            opt.solve_time_sec = (time_ns() - start_time) / 1.0e9
-            _log(opt, "done by affine elimination")
-            return
-        elseif barrier_dim == 0
+        if barrier_dim == 0
+            unique_point = size(nullspace, 2) == 0
             objective_direction = _objective_nullspace_direction(problem.objective_vector_min, nullspace)
             if any(!iszero, objective_direction)
                 opt.termination_status = MOI.DUAL_INFEASIBLE
@@ -263,10 +120,11 @@ function _optimize_impl!(opt::Optimizer{T}) where {T}
             opt.termination_status = MOI.OPTIMAL
             opt.primal_status = MOI.FEASIBLE_POINT
             opt.dual_status = MOI.NO_SOLUTION
-            opt.raw_status = "Constant on affine feasible set"
+            opt.raw_status = unique_point ? "Solved by affine elimination" :
+                             "Constant on affine feasible set"
             opt.result_count = 1
             opt.solve_time_sec = (time_ns() - start_time) / 1.0e9
-            _log(opt, "done on affine feasible set")
+            _log(opt, opt.raw_status)
             return
         end
 
@@ -393,7 +251,6 @@ function _optimize_impl!(opt::Optimizer{T}) where {T}
         for (index, variable) in enumerate(problem.original_variables)
             opt.variable_primal[variable] = _to_output_type(T, original_point[index])
         end
-        _populate_constraint_results!(opt, original_problem, original_point)
         opt.objective_value = _to_output_type(T, objective_value)
         opt.primal_status = MOI.FEASIBLE_POINT
         opt.dual_status = MOI.NO_SOLUTION

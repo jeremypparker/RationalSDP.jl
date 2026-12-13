@@ -36,7 +36,8 @@ and reselects them if the numerical type changes.
 - **Native Phase I** starts inside the cones, possibly outside the affine
   space. Newton steps minimize the logarithmic barrier plus quadratic
   penalties for affine residual and displacement from the seed. The
-  residual penalty increases between stages. Large systems can use
+  residual penalty increases between stages. Dense solves reuse `A' * A`
+  across stages and Newton iterations. Large systems can use
   blockwise barrier inverses and a Schur complement in equation space.
 
 Rationalizing free coordinates gives an exactly affine point. Recovery
@@ -114,10 +115,11 @@ overflow from converting numerator and denominator separately.
 ## Parallel arithmetic
 
 Start Julia with `--threads=auto` to allow parallel block assembly and
-face checks. Loading RationalSDP also extends the five-argument
-`LinearAlgebra.mul!` for matching real MultiFloat strided matrices and
-strided transpose, adjoint, symmetric or Hermitian inputs. This method
-affects matching products throughout the Julia session, including Hypatia.
+face checks. RationalSDP uses a private MultiFloat kernel for dense
+products in the native barrier methods, including the Phase I normal
+matrix and Phase II Gram matrices. It accepts strided matrices and
+transpose, adjoint, symmetric or Hermitian views of them. Hypatia and
+other packages retain their usual `LinearAlgebra.mul!` methods.
 
 For `C = α*A*B + β*C`, the kernel specializes zero `α` and zero or unit
 `β`. With multiple Julia threads, products of work `m*k*n ≥ 16_384` can

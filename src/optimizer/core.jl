@@ -490,7 +490,6 @@ mutable struct Optimizer{T<:Real} <: MOI.AbstractOptimizer
     result_count::Int
     variable_primal::Dict{MOI.VariableIndex,T}
     objective_value::Union{Nothing,T}
-    constraint_primal::Dict{Any,Any}
     quadratic_psd_functions::Dict{
         MOI.ConstraintIndex{MOI.VectorQuadraticFunction{T},MOI.PositiveSemidefiniteConeTriangle},
         MOI.VectorQuadraticFunction{T},
@@ -521,7 +520,6 @@ function Optimizer{T}(; kwargs...) where {T<:Rational}
         0,
         Dict{MOI.VariableIndex,T}(),
         nothing,
-        Dict{Any,Any}(),
         Dict{
             MOI.ConstraintIndex{
                 MOI.VectorQuadraticFunction{T},
@@ -581,7 +579,6 @@ function _reset_results!(opt::Optimizer)
     opt.result_count = 0
     empty!(opt.variable_primal)
     opt.objective_value = nothing
-    empty!(opt.constraint_primal)
     return
 end
 
@@ -690,11 +687,11 @@ function _log_raw(opt::Optimizer, message::AbstractString = "")
     return
 end
 
-function _log_newton(opt::Optimizer, message::AbstractString)
-    if !opt.silent && opt.settings.verbose && opt.settings.verbose_newton
-        println("[RationalSDP] ", message)
-    end
-    return
+_show_progress(opt::Optimizer) = !opt.silent && opt.settings.verbose && opt.settings.live_progress
+
+function _show_newton(opt::Optimizer, iteration::Int)
+    return _show_progress(opt) && opt.settings.verbose_newton &&
+           (iteration == 1 || iteration % opt.settings.inner_log_frequency == 0)
 end
 
 function _format_bytes(bytes::Integer)
@@ -1278,7 +1275,6 @@ function _numeric_settings(settings::Settings, ::Type{F}) where {F<:AbstractFloa
         rational_tolerance = _to_working_float(F, settings.rational_tolerance),
         verbose = settings.verbose,
         verbose_newton = settings.verbose_newton,
-        live_progress = settings.live_progress,
         inner_log_frequency = settings.inner_log_frequency,
         threaded = settings.threaded,
         threading_min_block_size = settings.threading_min_block_size,
@@ -1554,9 +1550,8 @@ function MOI.get(
     attr::MOI.AbstractConstraintAttribute,
     ci::MOI.ConstraintIndex{MOI.VectorQuadraticFunction{T},MOI.PositiveSemidefiniteConeTriangle},
 ) where {T<:Real}
-    if attr isa MOI.ConstraintPrimal && haskey(opt.constraint_primal, ci)
-        MOI.check_result_index_bounds(opt, attr)
-        return opt.constraint_primal[ci]
+    if attr isa MOI.ConstraintPrimal
+        return MOIU.get_fallback(opt, attr, ci)
     elseif attr isa MOI.ConstraintFunction
         return opt.quadratic_psd_functions[ci]
     elseif attr isa MOI.ConstraintSet
@@ -1570,9 +1565,8 @@ function MOI.get(
     attr::MOI.AbstractConstraintAttribute,
     ci::MOI.ConstraintIndex{MOI.ScalarQuadraticFunction{T},S},
 ) where {T<:Real,S}
-    if attr isa MOI.ConstraintPrimal && haskey(opt.constraint_primal, ci)
-        MOI.check_result_index_bounds(opt, attr)
-        return opt.constraint_primal[ci]
+    if attr isa MOI.ConstraintPrimal
+        return MOIU.get_fallback(opt, attr, ci)
     elseif attr isa MOI.ConstraintFunction
         return opt.scalar_quadratic_functions[ci]
     elseif attr isa MOI.ConstraintSet
@@ -1586,9 +1580,8 @@ function MOI.get(
     attr::MOI.AbstractConstraintAttribute,
     ci::MOI.ConstraintIndex{F,S},
 ) where {F,S}
-    if attr isa MOI.ConstraintPrimal && haskey(opt.constraint_primal, ci)
-        MOI.check_result_index_bounds(opt, attr)
-        return opt.constraint_primal[ci]
+    if attr isa MOI.ConstraintPrimal
+        return MOIU.get_fallback(opt, attr, ci)
     end
     return MOI.get(opt.storage, attr, ci)
 end

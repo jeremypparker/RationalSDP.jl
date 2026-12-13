@@ -16,7 +16,6 @@ using MultiFloats:
 import Nemo
 import Serialization
 using LinearAlgebra
-import LinearAlgebra: mul!
 using Tullio: @tullio
 using Printf
 using SparseArrays

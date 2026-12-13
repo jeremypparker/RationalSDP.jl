@@ -126,15 +126,9 @@ function _multifloat_tullio_matmul!(
     return C
 end
 
-"""
-    mul!(C, A, B, α, β)
-
-Threaded dense matmul for the real `MultiFloats.MultiFloat` types used by
-Hypatia. This is deliberately a single, narrow extension of
-`LinearAlgebra.mul!`; all other element types and matrix representations keep
-their normal LinearAlgebra methods.
-"""
-function mul!(
+# Keep the specialized kernel local. Extending LinearAlgebra.mul! on
+# MultiFloats' types would change dispatch for every package in the session.
+function _multifloat_mul!(
     C::StridedMatrix{T},
     A::_MultiFloatMatrixLike{T},
     B::_MultiFloatMatrixLike{T},
@@ -185,4 +179,14 @@ function mul!(
             threaded,
         )
     end
+end
+
+_dense_product(A, B) = A * B
+
+function _dense_product(
+    A::_MultiFloatMatrixLike{T},
+    B::_MultiFloatMatrixLike{T},
+) where {T<:MultiFloat}
+    C = Matrix{T}(undef, size(A, 1), size(B, 2))
+    return _multifloat_mul!(C, A, B, true, false)
 end
