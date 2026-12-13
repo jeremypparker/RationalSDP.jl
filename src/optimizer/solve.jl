@@ -406,6 +406,18 @@ function _optimize_impl!(opt::Optimizer{T}) where {T}
             opt.raw_status = tentative_face_search_used ?
                              "Feasible point found by tentative face search and validated exactly against the original SDP" :
                              "Solved"
+        elseif phase2_termination_reason == :hypatia_iteration_limit
+            opt.termination_status = MOI.ITERATION_LIMIT
+            opt.raw_status = "Phase II Hypatia iteration limit reached"
+        elseif phase2_termination_reason == :hypatia_slow_progress
+            opt.termination_status = MOI.SLOW_PROGRESS
+            opt.raw_status = "Phase II Hypatia stopped for slow progress"
+        elseif phase2_termination_reason == :hypatia_accuracy_limit
+            opt.termination_status = MOI.OTHER_LIMIT
+            opt.raw_status = "Phase II Hypatia stopped before the recovered point met the requested tolerances"
+        elseif phase2_termination_reason == :hypatia_numerical_error
+            opt.termination_status = MOI.NUMERICAL_ERROR
+            opt.raw_status = "Phase II Hypatia failed to converge, returning an exact feasible point"
         elseif phase2_termination_reason == :outer_iteration_limit
             opt.termination_status = MOI.ITERATION_LIMIT
             opt.raw_status = "Phase II outer iteration limit reached"

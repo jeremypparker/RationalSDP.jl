@@ -3827,7 +3827,7 @@ include("phase2_numerics_tests.jl")
             RationalSDP._to_working_array(F, phase1.anchor),
             phase1.phase2_initial_point,
         )
-            fallback = RationalSDP._phase2_hypatia_fallback(opt, problem, center, N, c)
+            fallback = RationalSDP._phase2_hypatia_search(opt, problem, center, N, c)
             @test fallback !== nothing
             @test fallback.converged
             recovered = RationalSDP._phase2_exact_refinement(

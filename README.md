@@ -41,6 +41,7 @@ RationalSDP currently supports:
 - `Rational{BigInt}` and other rational output types
 - selectable numerical working types: `Float64`, `Float64x2`, `BigFloat`, etc.
 - Hypatia-backed or native Phase I feasibility search
+- native barrier or direct Hypatia primal-dual Phase II optimization
 - exact affine elimination before the barrier solve
 - coordinate PSD face pruning for forced-boundary cases
 - optional facial-reduction passes with exact evidence certification
@@ -252,6 +253,34 @@ set_optimizer_attribute(model, "phase1_backend", :hypatia)
 set_optimizer_attribute(model, "quasiconvex_bisection_iterations", 24)
 ```
 
+### Choosing the Phase II optimizer
+
+By default, RationalSDP runs its native primal barrier method and retries
+with Hypatia if Newton centering or the line search reaches a limit.
+For problems where the first barrier subproblem is slow or has no center,
+select Hypatia directly before calling `optimize!`.
+
+```julia
+set_optimizer_attribute(model, "phase2_backend", :hypatia)
+set_optimizer_attribute(model, "phase2_float_type", Float64)
+set_optimizer_attribute(model, "max_iterations", 80)
+```
+
+For example, minimizing `x` subject to `x, y >= 0` has optimum zero.
+The native barrier objective `t*x - log(x) - log(y)` decreases without
+bound as `y` grows. A direct primal-dual search avoids spending Newton
+iterations on this centering problem.
+
+The direct backend uses Hypatia's dense QR/Cholesky solver at the Phase II
+precision. The precision defaults to `working_float_type`. The example uses
+`Float64` for BLAS acceleration. `max_iterations` limits Hypatia iterations
+and `phase2_outer_iterations` applies only to native path-following.
+`phase2_hypatia_fallback` controls retries only for the default
+`phase2_backend = :native`. Phase I has its own backend and iteration
+settings. Feasibility problems with zero objective finish after Phase I.
+
+### Conditioning
+
 For ill-conditioned facial-reduction coordinates, two opt-in settings carry
 conditioning through the normal `optimize!(model)` pipeline:
 
@@ -270,11 +299,12 @@ changes the exact feasibility checks. Both default to `false`. Use a separate
 facial-reduction cache file when changing the basis setting: later cache records
 are tied to the coordinates of preceding reductions.
 
-The full set of optimizer attributes is:
+### Optimizer attributes
 
 - `max_iterations`
 - `phase1_outer_iterations`
 - `phase2_outer_iterations`
+- `phase2_backend` (default `native`, also accepts `hypatia`)
 - `phase2_float_type` (default `auto`)
 - `phase2_hypatia_fallback` (default `true`)
 - `phase1_backend`
@@ -528,14 +558,16 @@ both its numerical stationarity and gap criteria. Iteration or line-search
 limits can still return an exact feasible primal point with a non-optimal
 termination status.
 
-If native Phase II centering reaches a Newton or line-search limit, the default
-`phase2_hypatia_fallback=true` retries objective optimization with Hypatia's
-primal-dual method at the configured Phase II precision. This helps when weakly
-penalized cone directions grow during primal centering. The fallback uses the same SDP
-and the original Phase I center. Its candidate still undergoes exact rational
-recovery and validation. A fallback is reported optimal only when numerical
-stationarity and the gap of the recovered exact point meet the configured
-criteria. Otherwise the original limit status is retained.
+Both direct and fallback Hypatia solves use the Phase I center and the same
+rational recovery. RationalSDP checks numerical stationarity and compares
+the objective of the recovered rational point with Hypatia's dual objective.
+For direct solves, an iteration limit or slow progress can yield
+`MOI.ITERATION_LIMIT` or `MOI.SLOW_PROGRESS` with `MOI.FEASIBLE_POINT`.
+If Hypatia reports an optimal or near-optimal point but the stationarity or
+recovered gap check fails, RationalSDP reports `MOI.OTHER_LIMIT`. A fallback
+retains the original native limit status unless both checks pass.
+Check `primal_status(model)` before using the returned point.
+
 Unconverged barrier subproblems display `--` for the gap, and exact recovery retains the best
 objective candidate rather than blindly using the last centering iterate. Phase II
 rounds affine coordinates on a shared binary grid to avoid denominator growth

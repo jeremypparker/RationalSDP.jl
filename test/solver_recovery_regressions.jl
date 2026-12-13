@@ -84,6 +84,17 @@ using Test, JuMP, LinearAlgebra, RationalSDP
         @test R._exact_primal_feasibility(problem, recovered.x_exact).ok
         @test 0 <= recovered.x_exact[1] < 1//10^10
         @test recovered.x_exact[1] < native.x_exact[1]
+
+        # A direct search works even with retries disabled.
+        @test opt.settings.phase2_backend == :native
+        opt.settings.phase2_backend = :hypatia
+        opt.settings.phase2_hypatia_fallback = false
+        direct = R._phase2_exact_solution(opt, problem, anchor, 2, R.Float64x2; subtitle = "test")
+        @test direct.barrier_parameter === nothing
+        @test !direct.hypatia_fallback_used
+        @test R._exact_primal_feasibility(problem, direct.x_exact).ok
+        @test 0 <= direct.x_exact[1] < 1//10^10
+        @test_throws ArgumentError R._validate_settings(R.Settings(phase2_backend = :unknown))
     end
 
     @testset "Fallback includes off-diagonal scaling, scalar cones, and affine offsets" begin
@@ -103,12 +114,19 @@ using Test, JuMP, LinearAlgebra, RationalSDP
         affine = R._numeric_affine_data(a.anchor, basis, R.Float64x2)
         N = R._numeric_nullspace!(affine)
         c = R._to_working_array(R.Float64x2, problem.objective_vector_min)
-        result = R._phase2_hypatia_fallback(opt, problem, R._to_working_array(R.Float64x2, a.anchor), N, c)
+        result = R._phase2_hypatia_search(opt, problem, R._to_working_array(R.Float64x2, a.anchor), N, c)
         @test result !== nothing
         @test abs(Float64(dot(c, result.candidate)) - 4) < 1e-10
         exact = R._phase2_exact_refinement(result.candidate, a.anchor, problem, opt.settings, a.anchor, basis, affine)
         @test R._exact_primal_feasibility(problem, exact).ok
         @test 11 <= R._exact_objective_value(problem, exact) < 11 + 1//10^10
+
+        # The Hypatia model omits the additive constant 7. Compare its
+        # dual objective against the recovered point in the same coordinates.
+        stationary = (; dual_objective = 4.0, converged = true)
+        @test R._phase2_hypatia_gap(problem, exact, stationary, Float64) < 1e-10
+        failed = (; dual_objective = 4.0, converged = false)
+        @test isinf(R._phase2_hypatia_gap(problem, exact, failed, Float64))
     end
 
     @testset "Exact refinement reuses its improved interior" begin

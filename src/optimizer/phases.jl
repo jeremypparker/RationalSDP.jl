@@ -1595,10 +1595,9 @@ function _objective_nullspace_direction(
     return transpose(nullspace) * c
 end
 
-# Native primal centering can drive weakly penalized cone directions to very
-# large values before reaching its first center. Recover with a primal-dual
-# solve of the same affine SDP, starting from the original (well-scaled) center.
-function _phase2_hypatia_fallback(
+# Both the direct backend and the fallback use the original Phase I center.
+# Native centering can drive weakly penalized cone directions to large values.
+function _phase2_hypatia_search(
     opt::Optimizer, problem::ProblemData, x0::Vector{F}, N::Matrix{F}, c::Vector{F},
 ) where {F<:AbstractFloat}
     settings = _numeric_settings(opt.settings, F)
@@ -1624,7 +1623,9 @@ function _phase2_hypatia_fallback(
         -N[positions, :] .* scales, x0[positions] .* scales, cones;
         obj_offset = offset,
     )
-    _log(opt, "Phase II: retrying objective optimization with Hypatia primal-dual search")
+    direct = opt.settings.phase2_backend == :hypatia
+    label = direct ? "Phase II Hypatia" : "Phase II Hypatia fallback"
+    _log(opt, "$label: starting primal-dual objective search")
     solver = Hypatia.Solvers.Solver{F}(
         ; verbose = !opt.silent && opt.settings.verbose,
         iter_limit = opt.settings.max_iterations,
@@ -1644,7 +1645,7 @@ function _phase2_hypatia_fallback(
     end
     status = Hypatia.Solvers.get_status(solver)
     coordinates = copy(Hypatia.Solvers.get_x(solver))
-    _log(opt, "Phase II Hypatia fallback: status=$(status), iter=$(Hypatia.Solvers.get_num_iters(solver))")
+    _log(opt, "$label: status=$(status), iter=$(Hypatia.Solvers.get_num_iters(solver))")
     _hypatia_solution_is_usable(coordinates, d) || return nothing
     candidate = x0 + N * coordinates
     all(isfinite, candidate) || return nothing
@@ -1674,12 +1675,32 @@ function _phase2_hypatia_fallback(
     end
     return (
         candidate = candidate,
+        status = status,
         dual_objective = Hypatia.Solvers.get_dual_obj(solver),
         # Hypatia solves to a tighter internal gap budget. NearOptimal can still
         # meet our stationarity tolerance; the recovered-point gap is checked below.
         converged = status in (Hypatia.Solvers.Optimal, Hypatia.Solvers.NearOptimal) &&
                     stationarity <= settings.phase2_gradient_tolerance,
     )
+end
+
+# Apply the same stationarity and recovered-point gap tests to both
+# direct Hypatia solves and retries after native path-following.
+function _phase2_hypatia_gap(problem, x_exact, result, ::Type{F}) where {F}
+    result.converged || return F(Inf)
+    objective = _to_working_float(F, _exact_phase2_objective_value(problem, x_exact))
+    return abs(objective - result.dual_objective)
+end
+
+function _phase2_hypatia_termination(status, gap, tolerance)
+    if status in (Hypatia.Solvers.Optimal, Hypatia.Solvers.NearOptimal)
+        return isfinite(gap) && gap <= tolerance ? :optimal : :hypatia_accuracy_limit
+    elseif status == Hypatia.Solvers.IterationLimit
+        return :hypatia_iteration_limit
+    elseif status == Hypatia.Solvers.SlowProgress
+        return :hypatia_slow_progress
+    end
+    return :hypatia_numerical_error
 end
 
 function _phase2_exact_solution(
@@ -1802,6 +1823,25 @@ function _phase2_exact_solution(
             )
         end
     end
+    if opt.settings.phase2_backend == :hypatia
+        result = _phase2_hypatia_search(opt, problem, x0, N_big, c_big)
+        result === nothing && error("Hypatia returned no usable Phase II point.")
+        x_exact = _phase2_exact_refinement(
+            result.candidate, anchor, problem, opt.settings, anchor, phase2_nullspace, numeric_affine,
+        )
+        gap = _phase2_hypatia_gap(problem, x_exact, result, F)
+        reason = _phase2_hypatia_termination(
+            result.status, gap, numeric_settings.optimality_gap_tolerance,
+        )
+        return (
+            x_exact = x_exact,
+            x_numeric = result.candidate,
+            barrier_parameter = nothing,
+            termination_reason = reason,
+            gap_bound = gap,
+            hypatia_fallback_used = false,
+        )
+    end
     barrier_parameter = one(F)
 
     phase2_columns = ["Iter", "Mu", "Objective", "Gap", "Time (s)"]
@@ -1867,7 +1907,7 @@ function _phase2_exact_solution(
     fallback = nothing
     if termination_reason in (:newton_iteration_limit, :line_search_failed) && opt.settings.phase2_hypatia_fallback
         fallback = try
-            _phase2_hypatia_fallback(opt, problem, x0, N_big, c_big)
+            _phase2_hypatia_search(opt, problem, x0, N_big, c_big)
         catch err
             err isa InterruptException && rethrow()
             _log(opt, _solver_failure_message("Phase II Hypatia fallback", err))
@@ -1900,8 +1940,7 @@ function _phase2_exact_solution(
     # Rational projection (or interpolation toward the anchor) can worsen a
     # numerical optimum. Check the gap of the returned exact point as well.
     if fallback !== nothing && fallback.converged
-        recovered_objective = _to_working_float(F, _exact_phase2_objective_value(problem, x_exact))
-        recovered_gap = abs(recovered_objective - fallback.dual_objective)
+        recovered_gap = _phase2_hypatia_gap(problem, x_exact, fallback, F)
         last_gap_bound = recovered_gap
         if isfinite(recovered_gap) && recovered_gap <= numeric_settings.optimality_gap_tolerance
             termination_reason = :optimal

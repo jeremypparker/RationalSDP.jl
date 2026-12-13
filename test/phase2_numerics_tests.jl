@@ -53,6 +53,51 @@
         @test isempty(R._affine_coordinates(R._to_working_array(Float64, particular), fixed))
     end
 
+    @testset "Direct Hypatia through JuMP" begin
+        model = rational_model(Rat)
+        @test get_optimizer_attribute(model, "phase2_backend") == :native
+        set_optimizer_attribute(model, "phase2_backend", "hypatia")
+        @test get_optimizer_attribute(model, "phase2_backend") == :hypatia
+        set_optimizer_attribute(model, "phase2_hypatia_fallback", false)
+        set_optimizer_attribute(model, "phase2_float_type", Float64)
+        set_optimizer_attribute(model, "optimality_gap_tolerance", 1e-5)
+        @variable(model, X[1:2, 1:2], PSD)
+        @constraint(model, X[1, 1] == 1)
+        @constraint(model, X[2, 2] == 1)
+        @objective(model, Max, 7 + 2 * X[1, 2])
+
+        # A limit still permits an exactly feasible result. Reusing the model
+        # with a larger budget must clear the previous termination status.
+        set_optimizer_attribute(model, "max_iterations", 1)
+        optimize!(model)
+        @test termination_status(model) == MOI.ITERATION_LIMIT
+        @test occursin("Hypatia iteration limit", raw_status(model))
+        @test primal_status(model) == MOI.FEASIBLE_POINT
+        @test is_psd_exact(value.(X))
+        @test objective_value(model) == 7 + 2 * value(X[1, 2])
+
+        set_optimizer_attribute(model, "max_iterations", 80)
+        optimize!(model)
+        @test termination_status(model) == MOI.OPTIMAL
+        @test primal_status(model) == MOI.FEASIBLE_POINT
+        @test value(X[1, 1]) == value(X[2, 2]) == 1
+        @test is_psd_exact(value.(X))
+        @test objective_value(model) == 7 + 2 * value(X[1, 2])
+        @test 0 <= 9 - objective_value(model) <= 1//100000
+    end
+
+    @testset "Hypatia termination requires stationarity and a recovered gap" begin
+        H = R.Hypatia.Solvers
+        reason = R._phase2_hypatia_termination
+        @test reason(H.NearOptimal, 1e-8, 1e-6) == :optimal
+        @test reason(H.Optimal, 1e-4, 1e-6) == :hypatia_accuracy_limit
+        @test reason(H.NearOptimal, Inf, 1e-6) == :hypatia_accuracy_limit
+        @test reason(H.Optimal, NaN, 1e-6) == :hypatia_accuracy_limit
+        @test reason(H.IterationLimit, 0.0, 1e-6) == :hypatia_iteration_limit
+        @test reason(H.SlowProgress, 0.0, 1e-6) == :hypatia_slow_progress
+        @test reason(H.NumericalFailure, 0.0, 1e-6) == :hypatia_numerical_error
+    end
+
     @testset "Independent Phase II float type" begin
         model = rational_model(Rat)
         @test get_optimizer_attribute(model, "phase2_float_type") === R.Float64x2

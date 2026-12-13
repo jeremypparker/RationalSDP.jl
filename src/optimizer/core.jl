@@ -243,6 +243,7 @@ Base.@kwdef mutable struct Settings
     max_iterations::Int = 80
     phase1_outer_iterations::Int = 100
     phase2_outer_iterations::Int = 24
+    phase2_backend::Symbol = :native
     phase2_hypatia_fallback::Bool = true
     phase2_float_type::DataType = AbstractFloat
     phase1_backend::Symbol = :hypatia
@@ -804,12 +805,14 @@ end
 
 function _log_banner(opt::Optimizer, problem::ProblemData)
     thread_count = opt.settings.threaded ? nthreads() : 1
+    method = opt.settings.phase2_backend == :hypatia ?
+             "Hypatia primal-dual + exact recovery" : "Primal barrier + exact recovery"
     _log_table(
         opt,
         "RationalSDP",
         ["Item", "Value"],
         [
-            ["Method", "Primal barrier + exact recovery"],
+            ["Method", method],
             ["Variables", string(length(problem.original_variables))],
             ["PSD blocks", string(length(problem.blocks))],
             ["Scalar slacks", string(length(problem.positive_scalars))],
@@ -1070,6 +1073,8 @@ function _validate_settings(settings::Settings)
 
     _working_float_type(settings)
     _phase2_float_type(settings)
+    settings.phase2_backend in (:native, :hypatia) ||
+        throw(ArgumentError("phase2_backend must be :native or :hypatia."))
     _phase1_backend(settings)
     _phase1_hypatia_float_type(settings)
     _phase1_hypatia_syssolver(settings)
