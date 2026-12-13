@@ -3,7 +3,13 @@
 const MOIU = MOI.Utilities
 const ExactRational = Rational{BigInt}
 
-"""Mutable counters collected during one `optimize!` call."""
+"""
+    FacialReductionStatistics()
+
+Create zeroed counters, timings and work estimates for one solve. The optimizer
+replaces this mutable accumulator at each `optimize!` call. Use
+[`facial_reduction_statistics`](@ref) to inspect a snapshot.
+"""
 mutable struct FacialReductionStatistics
     phase1_attempts::Int
     phase1_time_sec::Float64
@@ -239,6 +245,19 @@ MOIU.@model(
     false,
 )
 
+"""
+    Settings(; kwargs...)
+
+Solver options with keyword defaults. Pass the same keywords to
+[`Optimizer`](@ref) or set individual fields by name as JuMP optimizer
+attributes. For example, `Settings(working_float_type = Float64)` selects
+double precision for the numerical search. Exact arithmetic uses
+`Rational{BigInt}` independently of this choice.
+
+The phase-specific type fields use `AbstractFloat` to inherit the working
+type. Use `"auto"` for the equivalent string attribute. See the manual for
+the defaults, allowed ranges and interactions of all fields.
+"""
 Base.@kwdef mutable struct Settings
     max_iterations::Int = 80
     phase1_outer_iterations::Int = 100
@@ -447,6 +466,18 @@ function Base.showerror(io::IO, err::SPDSystemFactorizationError)
     print(io, "Failed to factor Newton system (dimension=", err.dimension, ").")
 end
 
+"""
+    Optimizer{T}(; kwargs...)
+    Optimizer(; kwargs...)
+
+Construct an incremental MathOptInterface optimizer with rational coefficient
+and result type `T` (default `Rational{BigInt}`). Keywords initialize
+[`Settings`](@ref). In JuMP use `GenericModel{T}(RationalSDP.Optimizer{T})`.
+
+The solver searches numerically and recovers rational primal values. Check
+`primal_status(model)` before reading them. Numerical convergence does not
+certify exact optimality. Dual solutions are unavailable.
+"""
 mutable struct Optimizer{T<:Real} <: MOI.AbstractOptimizer
     settings::Settings
     storage::StorageModel{T}
@@ -526,6 +557,17 @@ end
 
 Optimizer(; kwargs...) = Optimizer{Rational{BigInt}}(; kwargs...)
 
+"""
+    facial_reduction_statistics(opt::Optimizer) -> NamedTuple
+
+Return a snapshot of the current or most recent solve's
+[`FacialReductionStatistics`](@ref). Times are in seconds and cache sizes
+are approximate bytes. Arrays and dictionaries are copied, so a later solve
+cannot change the snapshot.
+
+After `optimize!(model)` in JuMP, call
+`facial_reduction_statistics(unsafe_backend(model))` on a RationalSDP model.
+"""
 function facial_reduction_statistics(opt::Optimizer)
     return _facial_reduction_statistics_snapshot(opt.facial_reduction_statistics)
 end

@@ -1,6 +1,6 @@
 name = "RationalSDP"
 uuid = "6f8d3dbf-3ef5-4e1c-bc88-94a196f4b194"
-version = "0.1.1"
+version = "0.1.0"
 authors = ["Jeremy P. Parker"]
 
 [deps]

@@ -32,8 +32,6 @@ jobs:
       - uses: julia-actions/cache@v3
         with:
           delete-old-caches: 'false'
-      # Resolve test sources explicitly, including the current SumOfSquares
-      # main dependency. No committed manifest is used on a fresh checkout.
       - name: Instantiate the test environment
         shell: julia --color=yes --startup-file=no --project=test {0}
         run: |
@@ -47,4 +45,12 @@ jobs:
           using RationalSDP
       - uses: julia-actions/julia-runtest@v1
         with:
-          coverage: 'false'
+          coverage: ${{ matrix.os == 'ubuntu-latest' && matrix.julia-version == '1' }}
+      - uses: julia-actions/julia-processcoverage@v1
+        if: matrix.os == 'ubuntu-latest' && matrix.julia-version == '1'
+      - uses: codecov/codecov-action@v7
+        if: matrix.os == 'ubuntu-latest' && matrix.julia-version == '1'
+        with:
+          files: lcov.info
+          disable_search: true
+          token: ${{ secrets.CODECOV_TOKEN }}

@@ -19,3 +19,7 @@
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local documentation environment and generated site.
+/docs/build/
+/docs/Manifest*.toml

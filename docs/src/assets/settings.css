@@ -1,0 +1,8 @@
+/* Keep long optimizer attribute names readable on narrow screens. */
+#documenter .docs-main table td code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+#documenter .docs-main table td:last-child {
+    min-width: 14em;
+}
