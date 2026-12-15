@@ -1226,6 +1226,143 @@ function _positive_definite_exact(matrix::Matrix{ExactRational})
     return true
 end
 
+# Verified floating-point test of positive definiteness for an exact
+# rational symmetric matrix X. Returns true or false only when the answer is
+# rigorous, and nothing when Float64 cannot decide (e.g. nearly singular X);
+# callers then fall back to the exact LDL test.
+#
+# Acceptance (Rump, "Verification of positive definiteness", BIT 2006): let
+# Xf = fl(X), so |X - Xf| <= 2u|Xf| + eta entrywise (the conversion of a
+# Rational{BigInt} may round twice). If Cholesky of A = Xf - diag(s), s_i >= c,
+# runs to completion in floating point, then A + dA is positive definite with
+# ||dA||_2 <= gamma_{n+1}/(1-gamma_{n+1}) tr(A) (Demmel; Higham, Thm 10.5),
+# plus an underflow term. Hence X = (A + dA) + (diag(s) + (X - Xf) - dA) is
+# positive definite once c bounds ||dA||_2 + ||X - Xf||_F.
+#
+# Rejection: an approximate eigenvector v with a negative Rayleigh quotient is
+# a certificate when v'Xv < 0 holds after bounding all rounding errors.
+function _positive_definite_verified_float(matrix::Matrix{ExactRational})
+    n = size(matrix, 1)
+    n == 0 && return true
+    u = eps(Float64) / 2
+    eta = nextfloat(0.0)
+    Xf = Matrix{Float64}(undef, n, n)
+    @inbounds for j in 1:n, i in 1:n
+        value = Float64(matrix[i, j])
+        isfinite(value) || return nothing
+        Xf[i, j] = value
+    end
+    # Bounds in BigFloat, rounded up to Float64. Constants include a factor
+    # of two of slack; the margin they cost is negligible next to rounding.
+    bounds = setprecision(BigFloat, 256) do
+        ub = BigFloat(u)
+        frob = sqrt(sum(BigFloat(value)^2 for value in Xf))
+        conversion = 2 * ub * frob + n * BigFloat(eta)
+        gamma = (n + 1) * ub / (1 - (n + 1) * ub)
+        alpha = gamma / (1 - gamma)
+        trace = sum(BigFloat(Xf[i, i]) for i in 1:n)
+        max_diagonal = maximum(BigFloat(Xf[i, i]) for i in 1:n)
+        underflow = 8 * (n + 1) * (2n + max(max_diagonal, zero(BigFloat))) * BigFloat(eta)
+        shift = 2 * (alpha * max(trace, zero(BigFloat)) + conversion + underflow)
+        gamma_quadratic = 2 * (2n + 2) * ub / (1 - (2n + 2) * ub)
+        (
+            shift = Float64(shift, RoundUp),
+            conversion = conversion,
+            gamma_quadratic = gamma_quadratic,
+        )
+    end
+    isfinite(bounds.shift) || return nothing
+
+    shifted = copy(Xf)
+    positive_shift = true
+    @inbounds for i in 1:n
+        shifted_diagonal = Float64(BigFloat(Xf[i, i]) - BigFloat(bounds.shift), RoundDown)
+        shifted[i, i] = shifted_diagonal
+        shifted_diagonal > 0 || (positive_shift = false)
+    end
+    if positive_shift && _unblocked_float_cholesky!(shifted)
+        return true
+    end
+
+    # Try to certify that X is not positive definite.
+    decomposition = try
+        eigen(Symmetric(Xf))
+    catch
+        return nothing
+    end
+    decomposition.values[1] < 0 || return nothing
+    v = decomposition.vectors[:, 1]
+    all(isfinite, v) || return nothing
+    certified_negative = setprecision(BigFloat, 256) do
+        vb = BigFloat.(v)
+        absolute = abs.(vb)
+        Xb = BigFloat.(Xf)
+        # Float64 evaluation of v'Xf v, as a numerical solver would compute it.
+        quadratic = BigFloat(dot(v, Xf * v))
+        rounding = bounds.gamma_quadratic * dot(absolute, abs.(Xb) * absolute) +
+                   4 * (n + 1)^2 * BigFloat(eta)
+        conversion = bounds.conversion * dot(vb, vb)
+        quadratic + rounding + conversion < 0
+    end
+    certified_negative && return false
+    return nothing
+end
+
+# Plain right-looking Cholesky without blocking or fused operations, so that
+# the componentwise backward error bound used above applies as stated.
+function _unblocked_float_cholesky!(A::Matrix{Float64})
+    n = size(A, 1)
+    @inbounds for j in 1:n
+        diagonal = A[j, j]
+        for k in 1:(j - 1)
+            diagonal -= A[j, k] * A[j, k]
+        end
+        (isfinite(diagonal) && diagonal > 0) || return false
+        pivot = sqrt(diagonal)
+        A[j, j] = pivot
+        for i in (j + 1):n
+            value = A[i, j]
+            for k in 1:(j - 1)
+                value -= A[i, k] * A[j, k]
+            end
+            A[i, j] = value / pivot
+        end
+    end
+    return true
+end
+
+# Exact strict positive definiteness, optionally filtered by the verified
+# floating-point test above. Both modes return exactly the same answers.
+function _positive_definite_checked(matrix::Matrix{ExactRational}, verified::Bool)
+    if verified
+        result = _positive_definite_verified_prefilter(matrix)
+        result === nothing || return result
+    end
+    return _positive_definite_exact(matrix)
+end
+
+# Verified test only, for callers that run their own exact fallback.
+function _positive_definite_verified_prefilter(matrix::Matrix{ExactRational})
+    size(matrix, 1) == size(matrix, 2) || return false
+    any(matrix .!= transpose(matrix)) && return false
+    for diagonal in axes(matrix, 1)
+        matrix[diagonal, diagonal] > 0 || return false
+    end
+    result = _positive_definite_verified_float(matrix)
+    _record_interior_check!(result === nothing ? :exact_fallback : :verified)
+    return result
+end
+
+# Counters for benchmarking how often the verified filter decides.
+const _INTERIOR_CHECK_COUNTS = Dict{Symbol,Int}()
+const _INTERIOR_CHECK_LOCK = ReentrantLock()
+function _record_interior_check!(kind::Symbol)
+    lock(_INTERIOR_CHECK_LOCK) do
+        _INTERIOR_CHECK_COUNTS[kind] = get(_INTERIOR_CHECK_COUNTS, kind, 0) + 1
+    end
+    return
+end
+
 function _nullspace_basis_exact(matrix::Matrix{ExactRational})
     column_count = size(matrix, 2)
     size(matrix, 1) == 0 &&
@@ -1249,11 +1386,12 @@ end
 function _strictly_interior_exact(
     x::Vector{ExactRational},
     blocks::Vector{BlockStructure},
-    positive_scalars::Vector{Int},
+    positive_scalars::Vector{Int};
+    verified::Bool = false,
 )
     _strictly_positive_exact(x, positive_scalars) || return false
     for block in blocks
-        if !_positive_definite_exact(_vector_to_matrix(x, block))
+        if !_positive_definite_checked(_vector_to_matrix(x, block), verified)
             return false
         end
     end

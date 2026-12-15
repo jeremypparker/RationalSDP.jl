@@ -63,8 +63,13 @@ first skip reduction and retry inconclusive probes with it enabled. An
 unknown best endpoint can still lead to bisection from a feasible opposite
 endpoint.
 
-An infeasible opposite endpoint gives `INFEASIBLE`. An inconclusive one gives
-`NUMERICAL_ERROR`. At an inconclusive midpoint the search stops with
+An opposite endpoint proved infeasible exactly (inconsistent equations, a
+fixed negative scalar or a fixed non-PSD block) gives `INFEASIBLE`. One that
+only the floating-point Phase I solver reports infeasible gives
+`LOCALLY_INFEASIBLE`. An inconclusive one gives `NUMERICAL_ERROR`. Every
+feasible probe point is lifted and validated exactly against the
+fixed-parameter problem as stated before it can be reported; a point that
+fails makes the probe inconclusive. At an inconclusive midpoint the search stops with
 `NUMERICAL_ERROR` and keeps the best feasible point. After `k` completed
 bisections, the interval width is its initial width divided by `2^k` and
 the result is `ITERATION_LIMIT` with the best feasible point. Hypatia's

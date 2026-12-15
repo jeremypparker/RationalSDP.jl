@@ -364,6 +364,16 @@ Base.@kwdef mutable struct Settings
     rational_tolerance::BigFloat = big"1e-40"
     recovery_tolerance_shrink::BigFloat = big"0.1"
     exact_refinement_bisections::Int = 48
+    # Strict-interior tests inside the exact recovery loops (Phase I rounding,
+    # Phase II rounding and bisection): :exact uses rational LDL throughout;
+    # :verified_float first tries a rigorous Float64 test and falls back to
+    # rational LDL only when it cannot decide. Final validation is always exact.
+    # Both give identical answers; :verified_float is never slower in benchmarks.
+    exact_interior_check::Symbol = :verified_float
+    # Phase I rational rounding of affine coordinates: :continued_fraction
+    # (simplest rational per coordinate) or :dyadic (shared power-of-two grid,
+    # as in Phase II).
+    phase1_rational_rounding::Symbol = :continued_fraction
     verbose::Bool = true
     verbose_newton::Bool = false
     live_progress::Bool = true
@@ -1114,6 +1124,10 @@ function _validate_settings(settings::Settings)
     _phase2_float_type(settings)
     settings.phase2_backend in (:native, :hypatia) ||
         throw(ArgumentError("phase2_backend must be :native or :hypatia."))
+    settings.exact_interior_check in (:exact, :verified_float) ||
+        throw(ArgumentError("exact_interior_check must be :exact or :verified_float."))
+    settings.phase1_rational_rounding in (:continued_fraction, :dyadic) ||
+        throw(ArgumentError("phase1_rational_rounding must be :continued_fraction or :dyadic."))
     _phase1_backend(settings)
     _phase1_hypatia_float_type(settings)
     _phase1_hypatia_syssolver(settings)

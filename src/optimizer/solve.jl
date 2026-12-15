@@ -275,6 +275,9 @@ function _optimize_impl!(opt::Optimizer{T}) where {T}
         elseif phase2_termination_reason == :hypatia_numerical_error
             opt.termination_status = MOI.NUMERICAL_ERROR
             opt.raw_status = "Phase II Hypatia failed to converge, returning an exact feasible point"
+        elseif phase2_termination_reason == :exact_recovery_accuracy_limit
+            opt.termination_status = MOI.OTHER_LIMIT
+            opt.raw_status = "Phase II converged numerically, but the recovered exact point did not meet the requested optimality tolerance"
         elseif phase2_termination_reason == :outer_iteration_limit
             opt.termination_status = MOI.ITERATION_LIMIT
             opt.raw_status = "Phase II outer iteration limit reached"

@@ -127,4 +127,44 @@
         @test 99999//100000 <= values[1, 2] <= 1
         @test is_psd_exact(values)
     end
+
+    @testset "Native Phase II optimality is checked on the recovered exact point" begin
+        gap = R._phase2_native_recovered_gap
+        # Recovery that keeps (or improves) the central objective adds nothing.
+        @test gap(1e-20, 0.0, 0.0) == 1e-20
+        @test gap(1e-20, 0.0, -1.0) == 1e-20
+        # Recovery that falls back towards the anchor adds the objective lost.
+        @test gap(1e-20, 0.0, 0.5) == 0.5 + 1e-20
+        @test gap(Inf, 0.0, 0.0) == Inf
+        @test gap(1e-20, Inf, 0.0) == Inf
+
+        function lp_model()
+            model = rational_model(Rat)
+            @variable(model, x >= 0)
+            @variable(model, y >= 0)
+            @constraint(model, x + y == 1)
+            @objective(model, Min, x)
+            return model, x, y
+        end
+
+        model, x, y = lp_model()
+        optimize!(model)
+        @test termination_status(model) == MOI.OPTIMAL
+        @test 0 < value(x) <= 1//10^16
+
+        # Rounding on a 1/4 grid without bisection cannot reproduce the
+        # boundary optimum, so recovery falls back to the Phase I anchor
+        # x = 1/2. The numerical barrier gap alone met the tolerance; the
+        # returned exact point does not, and must not be labelled optimal.
+        model, x, y = lp_model()
+        set_optimizer_attribute(model, "rational_tolerance", "0.25")
+        set_optimizer_attribute(model, "exact_refinement_bisections", 0)
+        optimize!(model)
+        @test termination_status(model) == MOI.OTHER_LIMIT
+        @test occursin("recovered exact point did not meet", raw_status(model))
+        @test primal_status(model) == MOI.FEASIBLE_POINT
+        @test value(x) + value(y) == 1
+        @test value(x) > 0 && value(y) > 0
+        @test objective_value(model) == value(x) == 1//2
+    end
 end

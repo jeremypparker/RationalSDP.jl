@@ -218,6 +218,82 @@ end
     @test boundary_probe.anchor === nothing
 end
 
+@testset "Quasiconvex numerical infeasibility is not reported as INFEASIBLE" begin
+    # At gamma = 1/2, [gamma*x 1; 1 x] is PSD only if x >= sqrt(2) > 1, but
+    # no exact argument (affine inconsistency or a fixed non-PSD block) shows
+    # it. Floating-point Phase I infeasibility is not a certificate.
+    model = rational_model(Rational{BigInt})
+    set_optimizer_attribute(model, "working_float_type", Float64)
+    set_optimizer_attribute(model, "quasiconvex_bisection_iterations", 3)
+    @variable(model, 0//1 <= gamma <= 1//2)
+    @variable(model, 0//1 <= x <= 1//1)
+    @constraint(model, Symmetric([gamma * x 1//1; 1//1 x]) in PSDCone())
+    @objective(model, Min, gamma)
+    optimize!(model)
+    @test termination_status(model) == MOI.LOCALLY_INFEASIBLE
+    @test termination_status(model) != MOI.INFEASIBLE
+    @test primal_status(model) == MOI.NO_SOLUTION
+    @test occursin("not certified exactly", MOI.get(backend(model), MOI.RawStatusString()))
+
+    # Search direction still follows numerical infeasibility at midpoints,
+    # but the result is only ever the exactly validated feasible endpoint.
+    model = rational_model(Rational{BigInt})
+    set_optimizer_attribute(model, "working_float_type", Float64)
+    set_optimizer_attribute(model, "quasiconvex_bisection_iterations", 2)
+    @variable(model, 0//1 <= gamma <= 2//1)
+    @variable(model, 0//1 <= x <= 1//1)
+    @constraint(model, Symmetric([gamma * x 1//1; 1//1 x]) in PSDCone())
+    @objective(model, Min, gamma)
+    optimize!(model)
+    @test termination_status(model) == MOI.ITERATION_LIMIT
+    @test is_psd_exact([value(gamma) * value(x) 1//1; 1//1 value(x)])
+end
+
+@testset "Quasiconvex probe points are validated exactly" begin
+    BR = Rational{BigInt}
+    model = rational_model(BR)
+    set_optimizer_attribute(model, "working_float_type", Float64)
+    @variable(model, 0//1 <= gamma <= 2//1)
+    @variable(model, 0//1 <= x <= 1//1)
+    @constraint(model, Symmetric([gamma * x 1//1; 1//1 x]) in PSDCone())
+    @objective(model, Min, gamma)
+
+    MOI.Utilities.attach_optimizer(backend(model))
+    opt = backend(model)
+    while !(opt isa RationalSDP.Optimizer)
+        opt = hasfield(typeof(opt), :optimizer) ? getfield(opt, :optimizer) :
+              getfield(opt, :model)
+    end
+    data = RationalSDP._detect_quasiconvex_parameter(opt)
+    template = RationalSDP._fixed_parameter_template(opt, data)
+    fixed = 2//1
+    probe = RationalSDP._fixed_parameter_feasible(opt, template, BR(fixed))
+    @test probe.status == :feasible
+
+    # The genuine point passes the final exact check against the
+    # fixed-parameter problem as stated.
+    validated = RationalSDP._validate_quasiconvex_probe(opt, template, BR(fixed), probe)
+    @test validated.status == :feasible
+    @test validated.anchor == probe.anchor
+
+    # A point that violates the original constraints (the zero vector breaks
+    # the constant off-diagonal entry) is rejected, and the probe becomes
+    # inconclusive rather than feasible.
+    original = RationalSDP._fixed_parameter_original_problem(template, BR(fixed))
+    @test RationalSDP._exact_primal_feasibility(
+        original, RationalSDP._lift_original_solution(probe.problem, probe.anchor),
+    ).ok
+    bad = (
+        status = :feasible,
+        problem = probe.problem,
+        anchor = zero(probe.anchor),
+        used_reduction = probe.used_reduction,
+    )
+    rejected = RationalSDP._validate_quasiconvex_probe(opt, template, BR(fixed), bad)
+    @test rejected.status == :unknown
+    @test rejected.anchor === nothing
+end
+
 @testset "Quasiconvex max scalar quadratic via JuMP" begin
     model = rational_model(Rational{BigInt})
     set_optimizer_attribute(model, "phase1_backend", :hypatia)

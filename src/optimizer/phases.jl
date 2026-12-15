@@ -150,12 +150,13 @@ function _best_exact_interior_on_segment(
     candidate::Vector{ExactRational},
     problem::ProblemData;
     max_bisections::Int,
+    verified::Bool = false,
 )
     candidate_objective = _exact_phase2_objective_value(problem, candidate)
     anchor_objective = _exact_phase2_objective_value(problem, anchor)
     candidate_objective < anchor_objective || return anchor
 
-    if _strictly_interior_exact(candidate, problem.blocks, problem.positive_scalars)
+    if _strictly_interior_exact(candidate, problem.blocks, problem.positive_scalars; verified)
         return candidate
     end
 
@@ -168,7 +169,7 @@ function _best_exact_interior_on_segment(
     for _ in 1:max_bisections
         weight = (lower + upper) / 2
         trial = anchor + weight * delta
-        if _strictly_interior_exact(trial, problem.blocks, problem.positive_scalars)
+        if _strictly_interior_exact(trial, problem.blocks, problem.positive_scalars; verified)
             lower = weight
             best = trial
         else
@@ -179,7 +180,7 @@ function _best_exact_interior_on_segment(
     return best
 end
 
-function _phase2_rational_coefficients(coefficients::Vector{F}, tolerance::F) where {F<:AbstractFloat}
+function _phase2_rational_coefficients(coefficients::AbstractVector{F}, tolerance::F) where {F<:AbstractFloat}
     # Independent continued-fraction approximations give large SDPs hundreds
     # of coprime denominators. A shared dyadic grid keeps exact LDL arithmetic
     # small while preserving the same absolute coefficient error tolerance.
@@ -222,6 +223,7 @@ function _phase2_exact_refinement(
             candidate,
             problem;
             max_bisections = try_direct_first ? 0 : settings.exact_refinement_bisections,
+            verified = settings.exact_interior_check == :verified_float,
         )
         if _exact_phase2_objective_value(problem, refined) <
            _exact_phase2_objective_value(problem, best)
@@ -237,6 +239,7 @@ function _phase2_exact_refinement(
         return _best_exact_interior_on_segment(
             anchor, last_candidate, problem;
             max_bisections = settings.exact_refinement_bisections,
+            verified = settings.exact_interior_check == :verified_float,
         )
     end
     return best
@@ -258,6 +261,13 @@ function _phase1_exact_recovery_rationalize_coordinates(
     tolerance::F,
     context::AbstractString,
 ) where {F<:AbstractFloat}
+    if opt.settings.phase1_rational_rounding == :dyadic
+        # One shared power-of-two denominator keeps the projected point's
+        # denominators bounded by 2^bits instead of a product of coprimes.
+        rational_coordinates = _phase2_rational_coefficients(coordinates, tolerance)
+        _phase1_exact_recovery_log(opt, "$(context): rounded coordinates to a dyadic grid")
+        return rational_coordinates
+    end
     if !opt.settings.phase1_exact_recovery_diagnostics
         return [_rationalize_float(value, tolerance) for value in coordinates]
     end
@@ -398,8 +408,9 @@ function _strictly_interior_exact_recovery_check(
     positive_scalars::Vector{Int},
     context::AbstractString,
 )
+    verified = opt.settings.exact_interior_check == :verified_float
     if !opt.settings.phase1_exact_recovery_diagnostics
-        return _strictly_interior_exact(x, blocks, positive_scalars)
+        return _strictly_interior_exact(x, blocks, positive_scalars; verified)
     end
 
     for index in positive_scalars
@@ -418,12 +429,23 @@ function _strictly_interior_exact_recovery_check(
             opt,
             "$(context): checking exact positive definiteness of block $(block_index) (size=$(block.size))",
         )
-        status = _positive_definite_exact_recovery_check(
-            opt,
-            _vector_to_matrix(x, block),
-            block_index,
-            context,
-        )
+        block_matrix = _vector_to_matrix(x, block)
+        filtered = verified ? _positive_definite_verified_prefilter(block_matrix) : nothing
+        status = if filtered !== nothing
+            _phase1_exact_recovery_log(
+                opt,
+                "$(context): block $(block_index) decided by verified floating-point test",
+            )
+            (ok = filtered, reason = filtered ? "positive definite (verified float)" :
+                                      "not positive definite (verified float)")
+        else
+            _positive_definite_exact_recovery_check(
+                opt,
+                block_matrix,
+                block_index,
+                context,
+            )
+        end
         if !status.ok
             _phase1_exact_recovery_log(
                 opt,
@@ -1685,6 +1707,16 @@ function _phase2_hypatia_gap(problem, x_exact, result, ::Type{F}) where {F}
     return abs(objective - result.dual_objective)
 end
 
+# Gap bound for the exact point returned by native path-following: the
+# barrier bound nu/mu of the central point plus any objective lost by rational
+# recovery (which may fall back towards the interior anchor).
+function _phase2_native_recovered_gap(
+    barrier_gap::F, central_objective::F, recovered_objective::F,
+) where {F<:AbstractFloat}
+    isfinite(barrier_gap) && isfinite(central_objective) || return F(Inf)
+    return barrier_gap + max(zero(F), recovered_objective - central_objective)
+end
+
 function _phase2_hypatia_termination(status, gap, tolerance)
     if status in (Hypatia.Solvers.Optimal, Hypatia.Solvers.NearOptimal)
         return isfinite(gap) && gap <= tolerance ? :optimal : :hypatia_accuracy_limit
@@ -1855,6 +1887,13 @@ function _phase2_exact_solution(
     last_gap_bound = _to_working_float(F, barrier_dim) / barrier_parameter
     termination_reason = :outer_iteration_limit
     best_x_numeric = copy(phase2_start_point)
+    # Objective of the last converged central-path point. The barrier bound
+    # nu/mu certifies only this numerical point; the returned exact point is
+    # checked against it after rational recovery.
+    central_objective = F(Inf)
+    # Reserve half of the gap budget for rational recovery, whose objective
+    # target is a quarter of the tolerance (see _phase2_exact_refinement).
+    path_gap_tolerance = numeric_settings.optimality_gap_tolerance / F(2)
     for outer_iteration in 1:opt.settings.phase2_outer_iterations
         last_barrier_parameter = barrier_parameter
         newton_result = _newton_phase2!(
@@ -1895,7 +1934,8 @@ function _phase2_exact_solution(
             )
             break
         end
-        if gap_bound <= numeric_settings.optimality_gap_tolerance
+        central_objective = dot(c_big, x0 + N_big * z)
+        if gap_bound <= path_gap_tolerance
             termination_reason = :optimal
             break
         end
@@ -1937,6 +1977,22 @@ function _phase2_exact_solution(
     end
     # Rational projection (or interpolation toward the anchor) can worsen a
     # numerical optimum. Check the gap of the returned exact point as well.
+    if termination_reason == :optimal
+        recovered_gap = _phase2_native_recovered_gap(
+            last_gap_bound,
+            central_objective,
+            _to_working_float(F, _exact_phase2_objective_value(problem, x_exact)),
+        )
+        last_gap_bound = recovered_gap
+        if !(recovered_gap <= numeric_settings.optimality_gap_tolerance)
+            _log(
+                opt,
+                "Phase II: recovered exact point misses the optimality tolerance " *
+                "(gap bound $(_format_metric(recovered_gap)))",
+            )
+            termination_reason = :exact_recovery_accuracy_limit
+        end
+    end
     if fallback !== nothing && fallback.converged
         recovered_gap = _phase2_hypatia_gap(problem, x_exact, fallback, F)
         last_gap_bound = recovered_gap
