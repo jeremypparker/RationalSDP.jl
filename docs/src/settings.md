@@ -95,6 +95,8 @@ own tolerances.
 | `rational_tolerance` | `BigFloat` | `1e-40` | Positive final absolute tolerance for recovering rational affine coordinates. |
 | `recovery_tolerance_shrink` | `BigFloat` | `0.1` | Multiply successive recovery tolerances by this factor in `(0, 1)`. Smaller values try fewer intermediate grids. |
 | `exact_refinement_bisections` | `Int` | `48` | Nonnegative limit on bisections toward a better point during Phase II recovery. Zero permits direct recovery only. |
+| `exact_interior_check` | `Symbol` | `:verified_float` | Strict-interior tests inside the Phase I and Phase II recovery loops. `:verified_float` first runs a rigorous `Float64` test (a shifted Cholesky accepts, a certified negative Rayleigh quotient rejects) and falls back to rational LDL only when that is inconclusive; `:exact` always uses rational LDL. Both give identical answers. Final validation is always exact. |
+| `phase1_rational_rounding` | `Symbol` | `:continued_fraction` | Phase I rounding of affine coordinates. `:continued_fraction` takes the simplest rational per coordinate; `:dyadic` uses one power-of-two grid, as Phase II does. Dyadic rounding gives much smaller denominators and was 6-34% faster on periodic KSE models, but can return a slightly different (sometimes worse) bound and larger denominators on small models. |
 
 For numerical type `F`, let `u = sqrt(eps(F))`. The gradient tolerance
 is at least `u` in native Phase I and `100u` in Phase II. The Phase II gap

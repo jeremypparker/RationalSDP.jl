@@ -59,12 +59,13 @@ For direct MOI code, install `MathOptInterface`, then use
 
 | Termination | Interpretation |
 |:--|:--|
-| `OPTIMAL` | Exact affine elimination, a feasible constant objective, a feasible best parameter endpoint, or numerical convergence of Phase II. |
+| `OPTIMAL` | Exact affine elimination, a feasible constant objective, a feasible best parameter endpoint, or Phase II convergence whose recovered exact point meets the gap target. |
 | `ITERATION_LIMIT` | Newton, outer, Hypatia or bisection budget reached. Check for a feasible incumbent. |
 | `SLOW_PROGRESS` | Native line search stalled or direct Hypatia reported slow progress. |
-| `OTHER_LIMIT` | Optimization used a tentative face, or Hypatia missed the stationarity or recovered gap target. |
+| `OTHER_LIMIT` | Optimization used a tentative face, Hypatia missed the stationarity or recovered gap target, or native Phase II converged but rational recovery lost more objective than the gap target allows. |
 | `NUMERICAL_ERROR` | Recovery, validation or a numerical solve failed. A direct Phase II solve or an inconclusive midpoint can still leave a feasible point. |
-| `INFEASIBLE` | Inconsistent affine equations, or the fallback endpoint of a monotone search was classified infeasible. The latter may rely on numerical evidence. |
+| `INFEASIBLE` | Inconsistent affine equations, or the fallback endpoint of a monotone search was proved infeasible exactly. |
+| `LOCALLY_INFEASIBLE` | The fallback endpoint of a monotone search was reported infeasible by the floating-point Phase I solver only; infeasibility is not certified. |
 | `DUAL_INFEASIBLE` | With no remaining cone, an affine nullspace direction makes the objective unbounded. |
 | `OTHER_ERROR` | Unrecognized Phase II stopping reason. |
 

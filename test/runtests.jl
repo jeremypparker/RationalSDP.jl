@@ -5,6 +5,7 @@ include("orthogonal_conditioning_tests.jl")
 include("solver_recovery_regressions.jl")
 include("phase2_numerics_tests.jl")
 include("constraint_results_tests.jl")
+include("verified_interior_tests.jl")
 
 @testset "RationalSDP JuMP integration" begin
     @testset "Optimizer metadata" begin
@@ -4015,7 +4016,13 @@ include("constraint_results_tests.jl")
         optimize!(instance.model)
         test_facial_reduction_statistics(instance.model)
 
-        @test termination_status(instance.model) == MOI.OPTIMAL
+        # Native Phase II converges, but rational recovery loses about 7e-10
+        # in objective, far above the gap tolerance (~2e-15 for Float64x2).
+        # This point was previously labelled OPTIMAL from the floating-point
+        # gap alone; it is an exactly feasible bound, not a certified optimum.
+        @test termination_status(instance.model) == MOI.OTHER_LIMIT
+        @test occursin("recovered exact point did not meet", raw_status(instance.model))
+        @test primal_status(instance.model) == MOI.FEASIBLE_POINT
         @test all(iszero(value(coeff)) for expr in instance.certificate.expressions for coeff in coefficients(expr))
         @test is_psd_exact(value.(instance.certificate.Q_even))
         @test is_psd_exact(value.(instance.certificate.Q_odd))

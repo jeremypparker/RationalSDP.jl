@@ -164,7 +164,7 @@ function _fixed_parameter_feasible(
     end
     problem = _instantiate_fixed_parameter_problem(opt, template, fixed_value)
     try
-        return _with_working_precision(opt.settings, function (F)
+        probe = _with_working_precision(opt.settings, function (F)
             result = _quasiconvex_feasible_point(opt, problem, F; facial_reduction)
             return (
                 status = result.status,
@@ -173,6 +173,7 @@ function _fixed_parameter_feasible(
                 used_reduction = result.facial_reduction_rounds > 0,
             )
         end)
+        return _validate_quasiconvex_probe(opt, template, fixed_exact, probe)
     catch err
         if err isa ErrorException && occursin(
             "could not be represented exactly over the rational coefficient field",
@@ -191,6 +192,35 @@ function _fixed_parameter_feasible(
         end
         rethrow()
     end
+end
+
+# Final exact check for a feasible probe. The recovered point lives on a
+# (possibly facially reduced) child problem: lift it and validate it against
+# the fixed-parameter problem as stated, as the main solve path does. A point
+# that fails is never reported; the probe becomes inconclusive.
+function _validate_quasiconvex_probe(
+    opt::Optimizer,
+    template::QuasiconvexProblemTemplate,
+    fixed_exact::ExactRational,
+    probe,
+)
+    probe.status == :feasible || return probe
+    original_point = _lift_original_solution(probe.problem, probe.anchor)
+    feasibility = _exact_primal_feasibility(
+        _fixed_parameter_original_problem(template, fixed_exact),
+        original_point,
+    )
+    feasibility.ok && return probe
+    _log(
+        opt,
+        "quasi-convex fixed probe was inconclusive: exact validation failed ($(feasibility.reason))",
+    )
+    return (
+        status = :unknown,
+        problem = probe.problem,
+        anchor = nothing,
+        used_reduction = probe.used_reduction,
+    )
 end
 
 function _fixed_parameter_probe_with_retry(
@@ -681,12 +711,10 @@ function _fixed_parameter_template(
     )
 end
 
-function _instantiate_fixed_parameter_problem(
-    opt::Optimizer{T},
+function _fixed_parameter_affine_system(
     template::QuasiconvexProblemTemplate,
-    fixed_value::T,
-) where {T<:Real}
-    fixed_exact = _exact_rational(fixed_value)
+    fixed_exact::ExactRational,
+)
     A = copy(template.A_base)
     b = copy(template.b_base)
     for patch in template.rhs_linear_patches
@@ -705,6 +733,39 @@ function _instantiate_fixed_parameter_problem(
             b[patch.row] -= patch.coefficient * half_square
         end
     end
+    return A, b
+end
+
+# The fixed-parameter problem exactly as stated by the model, before any face
+# pruning or facial reduction. Points are validated against it before they are
+# reported.
+function _fixed_parameter_original_problem(
+    template::QuasiconvexProblemTemplate,
+    fixed_exact::ExactRational,
+)
+    A, b = _fixed_parameter_affine_system(template, fixed_exact)
+    return ProblemData(
+        template.original_variables,
+        template.blocks,
+        template.positive_scalars,
+        copy(template.objective),
+        0 // 1,
+        copy(template.objective),
+        A,
+        b,
+        nothing,
+        nothing,
+        template.scalar_constraint_rows,
+        template.psd_constraint_blocks,
+    )
+end
+
+function _instantiate_fixed_parameter_problem(
+    opt::Optimizer{T},
+    template::QuasiconvexProblemTemplate,
+    fixed_value::T,
+) where {T<:Real}
+    A, b = _fixed_parameter_affine_system(template, _exact_rational(fixed_value))
 
     blocks, A, b, early_pruned_directions =
         _early_prune_psd_coordinate_faces(copy(template.blocks), A, b)
@@ -814,10 +875,13 @@ function _quasiconvex_feasible_point(
         phase1_status = phase1_result.phase1_status
     end
 
+    # Only exact arguments (out-of-bounds parameter, inconsistent affine
+    # system, fixed non-PSD block) give :infeasible. A floating-point Phase I
+    # infeasibility status steers the bisection but is not a certificate.
     status = if anchor !== nothing
         :feasible
     elseif _phase1_status_is_infeasible(phase1_status)
-        :infeasible
+        :numerically_infeasible
     else
         :unknown
     end
@@ -835,6 +899,28 @@ function _set_quasiconvex_endpoint_infeasible!(opt::Optimizer, endpoint_name::St
     opt.dual_status = MOI.NO_SOLUTION
     opt.raw_status = "Quasi-convex parameter $(endpoint_name) bound is infeasible"
     return true
+end
+
+function _set_quasiconvex_endpoint_numerically_infeasible!(opt::Optimizer, endpoint_name::String)
+    opt.termination_status = MOI.LOCALLY_INFEASIBLE
+    opt.primal_status = MOI.NO_SOLUTION
+    opt.dual_status = MOI.NO_SOLUTION
+    opt.raw_status =
+        "Quasi-convex parameter $(endpoint_name) bound was reported infeasible by the " *
+        "floating-point Phase I solver; infeasibility is not certified exactly"
+    return true
+end
+
+function _set_quasiconvex_fallback_probe_failure!(
+    opt::Optimizer, status::Symbol, endpoint_name::String,
+)
+    status == :infeasible &&
+        return _set_quasiconvex_endpoint_infeasible!(opt, endpoint_name)
+    status == :numerically_infeasible &&
+        return _set_quasiconvex_endpoint_numerically_infeasible!(opt, endpoint_name)
+    status == :unknown &&
+        return _set_quasiconvex_probe_unknown!(opt, endpoint_name)
+    return false
 end
 
 function _set_quasiconvex_probe_unknown!(opt::Optimizer, description::String)
@@ -859,10 +945,8 @@ function _quasiconvex_parameter_search!(
     if opt.settings.quasiconvex_skip_facial_reduction_after_clean_endpoint &&
        opt.settings.facial_reduction
         fallback_probe = _fixed_parameter_feasible(opt, template, fallback_endpoint, true)
-        fallback_probe.status == :infeasible &&
-            return _set_quasiconvex_endpoint_infeasible!(opt, fallback_name)
-        fallback_probe.status == :unknown &&
-            return _set_quasiconvex_probe_unknown!(opt, fallback_name)
+        _set_quasiconvex_fallback_probe_failure!(opt, fallback_probe.status, fallback_name) &&
+            return true
         fallback_problem = fallback_probe.problem
         fallback_point = fallback_probe.anchor
         facial_reduction = fallback_probe.used_reduction
@@ -923,10 +1007,8 @@ function _quasiconvex_parameter_search!(
             fallback_endpoint,
             facial_reduction,
         )
-        fallback_probe.status == :infeasible &&
-            return _set_quasiconvex_endpoint_infeasible!(opt, fallback_name)
-        fallback_probe.status == :unknown &&
-            return _set_quasiconvex_probe_unknown!(opt, fallback_name)
+        _set_quasiconvex_fallback_probe_failure!(opt, fallback_probe.status, fallback_name) &&
+            return true
         fallback_problem = fallback_probe.problem
         fallback_point = fallback_probe.anchor
     end
